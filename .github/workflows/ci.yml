@@ -41,28 +41,34 @@ jobs:
 
       - name: Install uv
         uses: chainguard-actions/astral-sh-setup-uv@d074662c6bd48040f94d5f5eeae1479d285f0177 # v10.3.3
+        with:
+          version: "0.13.7"
+          enable-cache: true
 
       - name: Install dependencies
-        run: uv sync --dev
+        run: uv sync --locked --dev
 
       - name: Lint with ruff
         run: |
-          uv run ruff check
-          uv run ruff format --check
+          uv run --locked ruff check
+          uv run --locked ruff format --check
 
       - name: Run unit tests
         run: |
-          uv run python -m pytest tests/ -v --cov=src/docling_japanese_books --cov-report=xml
+          uv run --locked python -m pytest tests/ -v --cov=src/docling_japanese_books --cov-report=xml
 
       - name: Test CLI help commands
         run: |
-          uv run docling-japanese-books --help
-          uv run docling-japanese-books download --help
-          uv run docling-japanese-books process --help
-          uv run docling-japanese-books search --help
+          uv run --locked docling-japanese-books --help
+          uv run --locked docling-japanese-books download --help
+          uv run --locked docling-japanese-books process --help
+          uv run --locked docling-japanese-books search --help
 
       - name: Upload coverage reports
         uses: chainguard-actions/codecov-codecov-action@4e95a2ab133962d45d778e4ce39d1e21e4e536de # v7.1.1
+        # Stop on verification or upload errors without failing the job.
+        continue-on-error: true
         with:
-          file: ./coverage.xml
-          fail_ci_if_error: false
+          version: v11.3.2
+          files: ./coverage.xml
+          fail_ci_if_error: true
