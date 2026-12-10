@@ -1,5 +1,6 @@
-"""Document processor using Docling with hardcoded configurations."""
+"""Document processor using Docling's Granite Docling v2 VLM pipeline."""
 
+import json
 import logging
 import time
 from dataclasses import dataclass, field
@@ -7,14 +8,19 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from docling.datamodel.accelerator_options import AcceleratorDevice, AcceleratorOptions
 from docling.datamodel.base_models import InputFormat
 from docling.datamodel.pipeline_options import (
-    EasyOcrOptions,
-    PdfPipelineOptions,
+    DocLangOptions,
+    VlmConvertOptions,
+    VlmPipelineOptions,
 )
-from docling.document_converter import DocumentConverter, PdfFormatOption
-from docling_core.transforms.chunker.hierarchical_chunker import HierarchicalChunker
+from docling.datamodel.vlm_prompts import DocLangTask
+from docling.document_converter import (
+    DocumentConverter,
+    ImageFormatOption,
+    PdfFormatOption,
+)
+from docling.pipeline.vlm_pipeline import VlmPipeline
 from rich.progress import (
     BarColumn,
     MofNCompleteColumn,
@@ -22,11 +28,9 @@ from rich.progress import (
     TextColumn,
     TimeElapsedColumn,
 )
-from transformers import AutoTokenizer
 
 from .config import config
-from .image_processor import ImageProcessor
-from .vector_db import MilvusVectorDB
+from .image_processor import ImageAnnotation, ImageMetadata, ImageProcessor
 
 
 @dataclass
@@ -43,49 +47,37 @@ class ProcessingResults:
 class DocumentProcessor:
     """Main document processor using Docling."""
 
-    def __init__(self) -> None:
+    def __init__(self, initialize_runtime: bool = True) -> None:
         """Initialize processor with preconfigured settings for Japanese documents."""
         self.logger = logging.getLogger(__name__)
         self.config = config
-        self._setup_tokenizer()
+        self._runtime_initialized = False
+        if initialize_runtime:
+            self.initialize_runtime()
+        self._ensure_directories()
+
+    def initialize_runtime(self) -> None:
+        """Initialize model and database resources only when processing starts."""
+        if self._runtime_initialized:
+            return
         self._setup_docling()
         self._setup_chunker()
         self._setup_vector_db()
         self._setup_image_processor()
-        self._ensure_directories()
+        self._runtime_initialized = True
 
-    def _setup_tokenizer(self) -> None:
-        """Load Granite Docling tokenizer with local caching."""
-        try:
-            self.logger.info(
-                f"Loading tokenizer: {self.config.chunking.tokenizer_model}"
-            )
-            cache_dir = (
-                Path(self.config.docling.artifacts_path).resolve() / "tokenizers"
-            )
-
-            self.tokenizer = AutoTokenizer.from_pretrained(
-                self.config.chunking.tokenizer_model,
-                trust_remote_code=True,
-                cache_dir=str(cache_dir),
-            )
-            self.logger.info("Granite Docling tokenizer loaded successfully")
-        except (OSError, ValueError, ConnectionError) as e:
-            self.logger.error(
-                f"Failed to load tokenizer {self.config.chunking.tokenizer_model}: {e}"
-            )
-            self.logger.info("Falling back to basic tokenization")
-            self.tokenizer = None
-        except Exception as e:
-            self.logger.error(
-                f"Unexpected error loading tokenizer {self.config.chunking.tokenizer_model}: {e}"
-            )
-            self.logger.info("Falling back to basic tokenization")
-            self.tokenizer = None
+    def close(self) -> None:
+        """Release persistent runtime resources."""
+        if hasattr(self, "vector_db"):
+            self.vector_db.close()
 
     def _setup_chunker(self) -> None:
         """Initialize hierarchical document chunker."""
         try:
+            from docling_core.transforms.chunker.hierarchical_chunker import (
+                HierarchicalChunker,
+            )
+
             self.chunker = HierarchicalChunker()
             self.logger.info("Document chunker initialized")
         except ImportError as e:
@@ -98,10 +90,12 @@ class DocumentProcessor:
             raise RuntimeError(f"Failed to initialize document chunker: {e}") from e
 
     def _setup_vector_db(self) -> None:
-        """Initialize Milvus vector database connection."""
+        """Initialize the Qdrant vector database connection."""
         try:
-            self.vector_db = MilvusVectorDB()
-            self.logger.info("Milvus vector database initialized")
+            from .vector_db import QdrantVectorDB
+
+            self.vector_db = QdrantVectorDB()
+            self.logger.info("Qdrant vector database initialized")
         except ConnectionError as e:
             self.logger.error(f"Failed to connect to vector database: {e}")
             raise RuntimeError(
@@ -131,84 +125,42 @@ class DocumentProcessor:
             raise RuntimeError(f"Failed to initialize image processor: {e}") from e
 
     def _setup_docling(self) -> None:
-        """Configure Docling converter with vision model support for Japanese documents."""
+        """Configure Docling's end-to-end Granite v2 conversion pipeline."""
         pipeline_options = self._create_pipeline_options()
-        self._configure_table_options(pipeline_options)
-        self._configure_vision_options(pipeline_options)
-        self._setup_artifacts_directory(pipeline_options)
-        self._create_document_converter(pipeline_options)
-
-    def _create_pipeline_options(self) -> PdfPipelineOptions:
-        """Create basic pipeline options."""
-        return PdfPipelineOptions(
-            accelerator_options=AcceleratorOptions(device=AcceleratorDevice.CUDA),
-            artifacts_path=self.config.docling.artifacts_path,
-            do_ocr=self.config.docling.enable_ocr,
-            do_table_structure=self.config.docling.do_table_structure,
-            generate_page_images=self.config.docling.generate_page_images,
-            ocr_options=EasyOcrOptions(
-                use_gpu=True,
-                download_enabled=True,
-                model_storage_directory=".models/EasyOCR",
-            ),
-        )
-
-    def _configure_table_options(self, pipeline_options: PdfPipelineOptions) -> None:
-        """Configure table structure options."""
-        if self.config.docling.do_table_structure:
-            pipeline_options.table_structure_options.do_cell_matching = (
-                self.config.docling.do_cell_matching
-            )
-
-    def _configure_vision_options(self, pipeline_options: PdfPipelineOptions) -> None:
-        """Configure vision model options."""
-        if self.config.docling.enable_vision:
-            self._setup_vision_model(pipeline_options)
-        else:
-            self._setup_basic_images(pipeline_options)
-
-    def _setup_vision_model(self, pipeline_options: PdfPipelineOptions) -> None:
-        """Setup vision model configuration."""
-        from docling.datamodel.pipeline_options import PictureDescriptionVlmOptions
-
-        pipeline_options.do_picture_description = True
-        pipeline_options.images_scale = self.config.docling.images_scale
-        pipeline_options.generate_picture_images = True
-
-        pipeline_options.picture_description_options = PictureDescriptionVlmOptions(
-            repo_id=self.config.docling.vision_model_repo_id,
-            prompt=self.config.docling.vision_prompt,
-            generation_config={"max_new_tokens": 200, "do_sample": False},
-            batch_size=8,
-            scale=2,
-            picture_area_threshold=0.05,
-        )
-
-        self.logger.info(
-            f"Vision model enabled: {self.config.docling.vision_model_repo_id}"
-        )
-
-    def _setup_basic_images(self, pipeline_options: PdfPipelineOptions) -> None:
-        """Setup basic image processing without vision model."""
-        pipeline_options.images_scale = self.config.docling.images_scale
-        pipeline_options.generate_picture_images = True
-        self.logger.info("Basic image generation enabled (vision models disabled)")
-
-    def _setup_artifacts_directory(self, pipeline_options: PdfPipelineOptions) -> None:
-        """Ensure artifacts directory exists and configure path."""
-        artifacts_path = Path(self.config.docling.artifacts_path).resolve()
-        artifacts_path.mkdir(parents=True, exist_ok=True)
-        pipeline_options.artifacts_path = artifacts_path
-        self.logger.info(f"Models will be stored in: {artifacts_path}")
-
-    def _create_document_converter(self, pipeline_options: PdfPipelineOptions) -> None:
-        """Create the document converter with configured options."""
         self.converter = DocumentConverter(
             format_options={
-                InputFormat.PDF: PdfFormatOption(pipeline_options=pipeline_options)
+                InputFormat.PDF: PdfFormatOption(
+                    pipeline_cls=VlmPipeline,
+                    pipeline_options=pipeline_options,
+                ),
+                InputFormat.IMAGE: ImageFormatOption(
+                    pipeline_cls=VlmPipeline,
+                    pipeline_options=pipeline_options,
+                ),
             }
         )
-        self.logger.info("Docling converter initialized with vision model support")
+        self.logger.info(
+            "Docling converter initialized with %s",
+            self.config.docling.vlm_model,
+        )
+
+    def _create_pipeline_options(self) -> VlmPipelineOptions:
+        """Create native Granite Docling v2 pipeline options."""
+        tasks = [DocLangTask(task) for task in self.config.docling.vlm_tasks]
+        vlm_options = VlmConvertOptions.from_preset(
+            self.config.docling.vlm_preset,
+            doclang=DocLangOptions(tasks=tasks),
+        )
+        artifacts_path = Path(self.config.docling.artifacts_path).resolve()
+        artifacts_path.mkdir(parents=True, exist_ok=True)
+
+        return VlmPipelineOptions(
+            artifacts_path=artifacts_path,
+            vlm_options=vlm_options,
+            generate_page_images=self.config.docling.generate_page_images,
+            generate_picture_images=True,
+            images_scale=self.config.docling.images_scale,
+        )
 
     def _ensure_directories(self) -> None:
         """Create required output directories."""
@@ -236,7 +188,7 @@ class DocumentProcessor:
                         continue
 
                     files.append(file_path)
-        except (OSError, PermissionError) as e:
+        except OSError as e:
             self.logger.error(f"Error accessing files in {directory}: {e}")
             raise RuntimeError(f"Failed to scan directory {directory}: {e}") from e
 
@@ -318,10 +270,12 @@ class DocumentProcessor:
 
         return results
 
-    def _process_images(self, conv_result: Any, doc_filename: str) -> list[Any]:
-        """Extract and store document images with vision annotations."""
-        extracted_images = []
-        if self.config.docling.enable_vision and conv_result.document.pictures:
+    def _process_images(
+        self, conv_result: Any, doc_filename: str
+    ) -> list[ImageMetadata]:
+        """Extract and store images produced by the DocLang conversion."""
+        extracted_images: list[ImageMetadata] = []
+        if conv_result.document.pictures:
             extracted_images = self.image_processor.extract_and_store_images(
                 conv_result.document, doc_filename
             )
@@ -334,9 +288,11 @@ class DocumentProcessor:
                 )
         return extracted_images
 
-    def _create_image_refs_mapping(self, extracted_images: list[Any]) -> dict[str, Any]:
+    def _create_image_refs_mapping(
+        self, extracted_images: list[ImageMetadata]
+    ) -> dict[str, dict[str, Any]]:
         """Map image self-references to metadata for chunk enhancement."""
-        image_refs = {}
+        image_refs: dict[str, dict[str, Any]] = {}
         if extracted_images:
             for img in extracted_images:
                 if img.get("self_ref"):
@@ -370,7 +326,7 @@ class DocumentProcessor:
         return enhanced_text
 
     def _create_enhanced_chunks(
-        self, chunks: Any, extracted_images: list[Any]
+        self, chunks: Any, extracted_images: list[ImageMetadata]
     ) -> tuple[list[str], list[dict[str, Any]]]:
         """Generate text chunks enriched with image information and metadata."""
         chunk_texts = []
@@ -400,9 +356,14 @@ class DocumentProcessor:
 
         return chunk_texts, chunk_metadata
 
-    def _prepare_metadata(self, file_path, chunk_texts, extracted_images) -> dict:
+    def _prepare_metadata(
+        self,
+        file_path: Path,
+        chunk_texts: list[str],
+        extracted_images: list[ImageMetadata],
+    ) -> dict[str, Any]:
         """Create document metadata with processing stats and Japanese content analysis."""
-        metadata = {
+        metadata: dict[str, Any] = {
             "file_path": str(file_path),
             "file_size": file_path.stat().st_size,
             "processed_at": datetime.now().isoformat(),
@@ -410,11 +371,12 @@ class DocumentProcessor:
             "num_chunks": len(chunk_texts),
             "num_images": len(extracted_images),
             "has_images": len(extracted_images) > 0,
-            "vision_enabled": self.config.docling.enable_vision,
+            "conversion_model": self.config.docling.vlm_model,
+            "image_hashes": [image["hash"] for image in extracted_images],
         }
 
         if extracted_images:
-            all_annotations = []
+            all_annotations: list[ImageAnnotation] = []
             for img in extracted_images:
                 all_annotations.extend(img.get("annotations", []))
             japanese_analysis = self.image_processor.analyze_japanese_content(
@@ -440,6 +402,10 @@ class DocumentProcessor:
             elif output_format == "markdown":
                 self._save_enhanced_markdown(
                     conv_result.document, doc_filename, extracted_images, processed_dir
+                )
+            elif output_format == "html":
+                conv_result.document.save_as_html(
+                    processed_dir / f"{doc_filename}.html"
                 )
             elif output_format == "jsonl":
                 self._save_chunks_jsonl(
@@ -475,7 +441,7 @@ class DocumentProcessor:
                     "metadata": metadata,
                     "images": extracted_images,
                 }
-                f.write(str(chunk_data) + "\n")
+                f.write(json.dumps(chunk_data, ensure_ascii=False) + "\n")
 
     def _save_document(self, conv_result: Any) -> None:
         """Process document with Late Chunking, save outputs, and store in vector database."""
@@ -490,8 +456,14 @@ class DocumentProcessor:
             )
 
             if use_late_chunking:
+                chunks = list(self.chunker.chunk(conv_result.document))
+                chunk_texts, chunk_metadata = self._create_enhanced_chunks(
+                    chunks, extracted_images
+                )
                 full_text = conv_result.document.export_to_markdown()
-                metadata = self._prepare_metadata(file_path, [], extracted_images)
+                metadata = self._prepare_metadata(
+                    file_path, chunk_texts, extracted_images
+                )
                 success = self.vector_db.insert_document_with_late_chunking(
                     doc_id=doc_filename,
                     full_document=full_text,
@@ -508,10 +480,6 @@ class DocumentProcessor:
                         f"Failed to store document with Late Chunking for {doc_filename}"
                     )
 
-                chunks = list(self.chunker.chunk(conv_result.document))
-                chunk_texts, chunk_metadata = self._create_enhanced_chunks(
-                    chunks, extracted_images
-                )
             else:
                 chunks = list(self.chunker.chunk(conv_result.document))
                 chunk_texts, chunk_metadata = self._create_enhanced_chunks(

@@ -23,7 +23,7 @@ import logging
 import sys
 import time
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 # Add src to path for imports
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
@@ -115,7 +115,7 @@ class ChunkingStrategyAnalyzer:
         """
 
     def analyze_model_capabilities(
-        self, models: Optional[list[str]] = None
+        self, models: list[str] | None = None
     ) -> dict[str, Any]:
         """
         Analyze capabilities of each model with different chunking strategies.
@@ -208,7 +208,7 @@ class ChunkingStrategyAnalyzer:
             }
 
         except Exception as e:
-            logger.error(f"  ❌ {strategy}: Failed - {str(e)}")
+            logger.exception(f"  ❌ {strategy}: Failed - {e}")
             return {
                 "status": "failed",
                 "error": str(e),
@@ -278,9 +278,7 @@ class ChunkingStrategyAnalyzer:
         model_analysis["alternatives"].append(
             {
                 "requested": strategy,
-                "actual": chunker.strategy_used
-                if hasattr(chunker, "strategy_used")
-                else "unknown",
+                "actual": getattr(chunker, "strategy_used", "unknown"),
                 "reason": result["fallback_reason"],
             }
         )
@@ -332,7 +330,7 @@ class ChunkingStrategyAnalyzer:
         analysis["alternatives"] = self._document_alternatives(analysis)
 
     def _generate_model_recommendations(
-        self, model_name: str, model_analysis: dict
+        self, model_name: str, model_analysis: dict[str, Any]
     ) -> list[str]:
         """Generate recommendations for specific model."""
         recommendations = []
@@ -377,7 +375,7 @@ class ChunkingStrategyAnalyzer:
         return recommendations
 
     def _document_model_limitations(
-        self, model_name: str, model_analysis: dict
+        self, model_name: str, model_analysis: dict[str, Any]
     ) -> list[str]:
         """Document known limitations for model."""
         limitations = []
@@ -424,7 +422,7 @@ class ChunkingStrategyAnalyzer:
 
         return limitations
 
-    def _analyze_strategy_compatibility(self, models: dict) -> dict[str, Any]:
+    def _analyze_strategy_compatibility(self, models: dict[str, Any]) -> dict[str, Any]:
         """Analyze which strategies work with which models."""
         compatibility = {}
 
@@ -462,7 +460,7 @@ class ChunkingStrategyAnalyzer:
 
         return compatibility
 
-    def _create_performance_summary(self, models: dict) -> dict[str, Any]:  # type: ignore[type-arg]
+    def _create_performance_summary(self, models: dict[str, Any]) -> dict[str, Any]:
         """Generate performance summary across all models."""
         summary = {
             "fastest_combinations": [],
@@ -526,9 +524,11 @@ class ChunkingStrategyAnalyzer:
 
         return summary
 
-    def _generate_global_recommendations(self, analysis: dict) -> dict[str, list[str]]:  # type: ignore[misc]
+    def _generate_global_recommendations(
+        self, analysis: dict[str, Any]
+    ) -> dict[str, list[str]]:
         """Generate global recommendations based on use cases."""
-        # Note: analysis parameter available for future use
+        del analysis  # Reserved for future corpus-specific recommendations.
         return {
             "production_quality": [
                 "Use BGE-M3 with late chunking for best Japanese context preservation",
@@ -552,7 +552,7 @@ class ChunkingStrategyAnalyzer:
             ],
         }
 
-    def _document_alternatives(self, analysis: dict) -> dict[str, Any]:
+    def _document_alternatives(self, analysis: dict[str, Any]) -> dict[str, Any]:
         """Document alternative approaches when preferred strategies fail."""
         alternatives = {}
 
@@ -589,7 +589,7 @@ class ChunkingStrategyAnalyzer:
 
         return alternatives
 
-    def generate_report(self, analysis: dict, output_path: Optional[str] = None) -> str:  # type: ignore[type-arg]
+    def generate_report(self, analysis: dict, output_path: str | None = None) -> str:  # type: ignore[type-arg]
         """Generate comprehensive human-readable report."""
         report_lines = self._generate_report_header(analysis)
         report_lines.extend(self._generate_model_analysis_section(analysis))
@@ -620,7 +620,7 @@ class ChunkingStrategyAnalyzer:
             "",
         ]
 
-    def _generate_model_analysis_section(self, analysis: dict) -> list[str]:  # type: ignore[type-arg]
+    def _generate_model_analysis_section(self, analysis: dict[str, Any]) -> list[str]:
         """Generate model-by-model analysis section."""
         report_lines = ["## Model Analysis", ""]
 
@@ -632,8 +632,8 @@ class ChunkingStrategyAnalyzer:
         return report_lines
 
     def _generate_single_model_section(
-        self, model_name: str, model_data: dict
-    ) -> list[str]:  # type: ignore[type-arg]
+        self, model_name: str, model_data: dict[str, Any]
+    ) -> list[str]:
         """Generate analysis section for a single model."""
         lines = [
             f"### {model_name}",
@@ -839,8 +839,8 @@ def main():
         print(f"\\nDetailed results: {args.output}")
         print(f"Human-readable report: {args.report}")
 
-    except Exception as e:
-        logger.error(f"Analysis failed: {e}")
+    except Exception:
+        logger.exception("Analysis failed")
         sys.exit(1)
 
 

@@ -3,7 +3,6 @@
 import logging
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
 
 from huggingface_hub import HfApi, snapshot_download
 from rich.console import Console
@@ -11,6 +10,7 @@ from rich.progress import (
     BarColumn,
     Progress,
     SpinnerColumn,
+    TaskID,
     TaskProgressColumn,
     TextColumn,
 )
@@ -23,8 +23,8 @@ class DownloadResult:
     """Model download operation result with path and error information."""
 
     success: bool
-    model_path: Optional[Path] = None
-    error: Optional[str] = None
+    model_path: Path | None = None
+    error: str | None = None
 
 
 class ModelDownloader:
@@ -41,7 +41,7 @@ class ModelDownloader:
         self.logger.info(f"Models directory: {self.models_dir}")
 
         self.downloaded_count = 0
-        self.total_models = 3
+        self.total_models = 2
         self.hf_api = HfApi()
 
     def _verify_model_exists(self, repo_id: str) -> bool:
@@ -60,7 +60,8 @@ class ModelDownloader:
         cache_subdir: str,
         emoji: str,
         progress: Progress,
-        task_id: int,
+        task_id: TaskID,
+        local_dir: Path | None = None,
     ) -> DownloadResult:
         """Download model from HuggingFace Hub with verification and progress updates."""
         progress.update(
@@ -76,12 +77,18 @@ class ModelDownloader:
             task_id, description=f"{emoji} Downloading {model_type}: {repo_id}"
         )
         try:
-            cache_dir = self.models_dir / cache_subdir
-            model_path = snapshot_download(
-                repo_id=repo_id,
-                cache_dir=str(cache_dir),
-                local_files_only=False,
-            )
+            if local_dir:
+                model_path = snapshot_download(
+                    repo_id=repo_id,
+                    local_dir=local_dir,
+                    local_files_only=False,
+                )
+            else:
+                model_path = snapshot_download(
+                    repo_id=repo_id,
+                    cache_dir=self.models_dir / cache_subdir,
+                    local_files_only=False,
+                )
 
             self.downloaded_count += 1
             progress.update(
@@ -99,19 +106,22 @@ class ModelDownloader:
             self.logger.error(error_msg)
             return DownloadResult(success=False, error=error_msg)
 
-    def download_tokenizer(self, progress: Progress, task_id: int) -> DownloadResult:
-        """Download Granite Docling tokenizer model."""
+    def download_conversion_model(
+        self, progress: Progress, task_id: TaskID
+    ) -> DownloadResult:
+        """Download the Granite Docling v2 conversion model."""
         return self._download_model(
-            repo_id=self.config.chunking.tokenizer_model,
-            model_type="tokenizer",
-            cache_subdir="tokenizers",
+            repo_id=self.config.docling.vlm_model,
+            model_type="conversion",
+            cache_subdir="conversion-cache",
             emoji="📝",
             progress=progress,
             task_id=task_id,
+            local_dir=self._model_directory(self.config.docling.vlm_model),
         )
 
     def download_embedding_model(
-        self, progress: Progress, task_id: int
+        self, progress: Progress, task_id: TaskID
     ) -> DownloadResult:
         """Download BGE-M3 multilingual embedding model."""
         return self._download_model(
@@ -123,31 +133,12 @@ class ModelDownloader:
             task_id=task_id,
         )
 
-    def download_vision_model(self, progress: Progress, task_id: int) -> DownloadResult:
-        """Download Granite Vision model for image descriptions."""
-        if not self.config.docling.enable_vision:
-            progress.update(task_id, description="⏭️  Vision model disabled, skipping")
-            self.logger.info("Vision models disabled, skipping download")
-            return DownloadResult(success=True)
-
-        return self._download_model(
-            repo_id=self.config.docling.vision_model_repo_id,
-            model_type="vision",
-            cache_subdir="vision",
-            emoji="👁️",
-            progress=progress,
-            task_id=task_id,
-        )
-
     def download_all_models(self) -> dict[str, DownloadResult]:
         """Download all configured models with progress display and error handling."""
         self.logger.info("🚀 Starting model downloads...")
 
         results = {}
         self.downloaded_count = 0
-
-        if not self.config.docling.enable_vision:
-            self.total_models = 2
 
         with Progress(
             SpinnerColumn(),
@@ -160,17 +151,14 @@ class ModelDownloader:
                 "📦 Preparing downloads...", total=self.total_models
             )
             progress.update(task_id, advance=0)
-            results["tokenizer"] = self.download_tokenizer(progress, task_id)
-            if results["tokenizer"].success:
+            results["conversion"] = self.download_conversion_model(progress, task_id)
+            if results["conversion"].success:
                 progress.update(task_id, advance=1)
 
             results["embedding"] = self.download_embedding_model(progress, task_id)
             if results["embedding"].success:
                 progress.update(task_id, advance=1)
 
-            results["vision"] = self.download_vision_model(progress, task_id)
-            if results["vision"].success or not self.config.docling.enable_vision:
-                progress.update(task_id, advance=1)
             progress.update(
                 task_id,
                 description=f"🎯 Downloads completed ({self.downloaded_count}/{self.total_models})",
@@ -189,25 +177,29 @@ class ModelDownloader:
 
     def check_models_exist(self) -> dict[str, bool]:
         """Verify which models exist in local cache."""
-        models_to_check = [
-            ("tokenizer", "tokenizers"),
-            ("embedding", "embeddings"),
-            ("vision", "vision"),
-        ]
+        conversion_path = self._model_directory(self.config.docling.vlm_model)
+        embedding_path = self.models_dir / "embeddings"
+        return {
+            "conversion": self._conversion_model_complete(conversion_path),
+            "embedding": embedding_path.exists() and any(embedding_path.iterdir()),
+        }
 
-        status = {}
-        for model_name, cache_subdir in models_to_check:
-            model_path = self.models_dir / cache_subdir
-            status[model_name] = model_path.exists() and any(model_path.iterdir())
+    def _model_directory(self, repo_id: str) -> Path:
+        """Return the flattened model directory used by Docling artifacts."""
+        return self.models_dir / repo_id.replace("/", "--")
 
-        return status
+    @staticmethod
+    def _conversion_model_complete(model_path: Path) -> bool:
+        """Require completed weights as well as model metadata."""
+        if not (model_path / "config.json").is_file():
+            return False
+        return any(model_path.glob("*.safetensors")) or any(
+            model_path.glob("pytorch_model*.bin")
+        )
 
     def get_model_info(self) -> dict[str, str]:
         """Return configured model repository IDs."""
         return {
-            "tokenizer": self.config.chunking.tokenizer_model,
+            "conversion": self.config.docling.vlm_model,
             "embedding": self.config.chunking.embedding_model,
-            "vision": self.config.docling.vision_model_repo_id
-            if self.config.docling.enable_vision
-            else "disabled",
         }

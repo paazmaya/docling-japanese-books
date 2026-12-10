@@ -23,23 +23,19 @@ classifiers = [
 ]
 
 dependencies = [
-    "docling>=2.94.0",
-    "docling-core>=1.0.0",
-    "pymilvus>=2.6.2",
+    "docling-slim[format-pdf,format-office,format-web,models-vlm-inline,feat-chunking]>=2.157.0",
+    "qdrant-client>=1.16.0",
     "click>=8.1.0",
     "pydantic>=2.0.0",
     "rich>=13.0.0",
     "tqdm>=4.65.0",
     "sentence-transformers>=2.2.0",
-    "transformers>=4.30.0",
-    "FlagEmbedding>=1.2.0",
-    "torch>=2.10.0",
+    "transformers>=5.23.0,<6.0.0",
+    "huggingface-hub>=0.23.0,<3.0.0",
+    "torch>=2.10.0,<3.0.0",
     "numpy>=1.24.0",
-    "pandas>=2.0.0",
-    "pathlib-mate>=1.0.0",
-    "easyocr>=1.7.2",
-    "rapidocr>=3.4.2",
-    "onnxruntime>=1.21.0",
+    "pillow>=10.0.0,<14.0.0",
+    "multiprocess>=0.70.19",
 ]
 
 [project.optional-dependencies]
@@ -51,22 +47,8 @@ dev = [
     "pre-commit>=3.0.0",
 ]
 
-vision = [
-    "opencv-python>=4.8.0",
-    "pillow>=12.2.0",
-    "requests>=2.33.0",
-    "docling[vlm]>=2.0.0",
-]
-
-databases = [
-    "pymongo>=4.5.0",
-    "redis>=5.0.0",
-    "chromadb>=1.5.9",
-    "qdrant-client>=1.6.0",
-]
-
 all = [
-    "docling-japanese-books[dev,vision,databases]"
+    "docling-japanese-books[dev]"
 ]
 
 [project.scripts]
@@ -186,10 +168,14 @@ addopts = [
     "--cov-report=xml",
 ]
 testpaths = ["tests"]
+markers = [
+    "model_smoke: downloads and runs the Granite Docling v2 2B checkpoint",
+]
 filterwarnings = [
     "error",
     "ignore::UserWarning",
     "ignore::DeprecationWarning",
+    "ignore:'return' in a 'finally' block:SyntaxWarning:multiprocess.connection",
 ]
 
 # Coverage configuration

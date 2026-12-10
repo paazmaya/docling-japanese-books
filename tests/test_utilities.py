@@ -34,7 +34,7 @@ class TestQuantizationAnalysis:
             compression_ratio=4.0,
             description="Test method",
             implementation_complexity="Simple",
-            supported_databases=["milvus", "pinecone"],
+            supported_databases=["qdrant"],
         )
 
         assert method.name == "test_method"
@@ -44,7 +44,7 @@ class TestQuantizationAnalysis:
         assert abs(method.compression_ratio - 4.0) < 0.001
         assert method.description == "Test method"
         assert method.implementation_complexity == "Simple"
-        assert "milvus" in method.supported_databases
+        assert "qdrant" in method.supported_databases
 
     def test_book_collection_initialization(self):
         """Test BookCollection initialization and calculations."""

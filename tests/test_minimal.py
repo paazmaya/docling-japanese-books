@@ -21,7 +21,7 @@ def test_config_basic_loading():
 def test_config_values_reasonable():
     """Test that configuration values are reasonable."""
     # Test basic types and ranges
-    assert isinstance(config.docling.enable_ocr, bool)
+    assert config.docling.vlm_preset == "granite_docling_v2_2b"
     assert isinstance(config.docling.max_file_size_mb, int)
     assert config.docling.max_file_size_mb > 0
 
@@ -92,7 +92,7 @@ def test_database_configuration():
     # Test connection parameters
     params = config.database.get_connection_params()
     assert isinstance(params, dict)
-    assert "uri" in params
+    assert "path" in params
 
     # Test configuration values
     assert config.database.collection_name
@@ -102,16 +102,15 @@ def test_database_configuration():
 def test_model_configuration_strings():
     """Test that model configuration strings are valid."""
     # Test model names are non-empty strings
-    assert isinstance(config.chunking.tokenizer_model, str)
-    assert len(config.chunking.tokenizer_model) > 0
-    assert "/" in config.chunking.tokenizer_model  # Should be HF format
+    assert isinstance(config.docling.vlm_model, str)
+    assert len(config.docling.vlm_model) > 0
+    assert "/" in config.docling.vlm_model  # Should be HF format
 
     assert isinstance(config.chunking.embedding_model, str)
     assert len(config.chunking.embedding_model) > 0
     assert "/" in config.chunking.embedding_model  # Should be HF format
 
-    assert isinstance(config.docling.vision_model_repo_id, str)
-    assert len(config.docling.vision_model_repo_id) > 0
+    assert config.docling.vlm_tasks == ["detailed"]
 
 
 def test_path_configurations():
@@ -121,11 +120,10 @@ def test_path_configurations():
     assert not Path(config.output.output_base_dir).is_absolute()
 
     # Test that database URI is valid
-    db_uri = config.database.milvus_uri
-    assert isinstance(db_uri, str)
-    assert len(db_uri) > 0
-    # URI can be either local file path (.db) or network URL (http/https)
-    assert db_uri.endswith(".db") or db_uri.startswith(("http://", "https://"))
+    db_path = config.database.local_path
+    assert isinstance(db_path, str)
+    assert len(db_path) > 0
+    assert not Path(db_path).is_absolute()
 
 
 if __name__ == "__main__":

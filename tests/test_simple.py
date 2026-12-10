@@ -27,7 +27,7 @@ def test_configuration_basic_values():
 
     # Database config
     assert isinstance(config.database.database_type, str)
-    assert config.database.database_type == "milvus"
+    assert config.database.database_type == "qdrant"
     assert isinstance(config.database.embedding_dimension, int)
     assert config.database.embedding_dimension > 0
 
@@ -118,19 +118,19 @@ def test_database_connection_params():
     # Test connection parameters
     params = config.database.get_connection_params()
     assert isinstance(params, dict)
-    assert "uri" in params
-    assert params["uri"] == uri
+    assert "path" in params
+    assert params["path"] == uri
 
 
 def test_model_configuration():
     """Test model configuration strings."""
     from docling_japanese_books.config import config
 
-    # Test tokenizer model
-    tokenizer_model = config.chunking.tokenizer_model
-    assert isinstance(tokenizer_model, str)
-    assert len(tokenizer_model) > 0
-    assert "/" in tokenizer_model  # Should be HuggingFace format
+    # Test conversion model
+    conversion_model = config.docling.vlm_model
+    assert isinstance(conversion_model, str)
+    assert len(conversion_model) > 0
+    assert "/" in conversion_model  # Should be HuggingFace format
 
     # Test embedding model
     embedding_model = config.chunking.embedding_model
@@ -179,12 +179,9 @@ def test_boolean_flags():
     """Test boolean configuration flags."""
     from docling_japanese_books.config import config
 
-    # Test docling boolean flags
-    assert isinstance(config.docling.enable_ocr, bool)
-    assert isinstance(config.docling.enable_vision, bool)
-    assert isinstance(config.docling.do_table_structure, bool)
-    assert isinstance(config.docling.do_cell_matching, bool)
+    # Test Docling conversion flags
     assert isinstance(config.docling.generate_page_images, bool)
+    assert config.docling.vlm_tasks
 
     # Test chunking boolean flags
     assert isinstance(config.chunking.use_late_chunking, bool)

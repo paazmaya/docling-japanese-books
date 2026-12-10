@@ -1,446 +1,309 @@
-"""
-Vector database operations using Milvus.
-
-Milvus Lite docs: https://milvus.io/docs/milvus_lite.md
-"""
+"""Qdrant vector storage and semantic search."""
 
 import logging
+import uuid
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
-from pymilvus import MilvusClient  # type: ignore[import-untyped]
+from qdrant_client import QdrantClient
+from qdrant_client.http.models import (
+    Distance,
+    FieldCondition,
+    Filter,
+    FilterSelector,
+    MatchValue,
+    PointStruct,
+    VectorParams,
+)
 from sentence_transformers import SentenceTransformer
 
 from .config import config
 from .late_chunking import LateChunkingProcessor
 
 
-class MilvusVectorDB:
-    """Milvus vector database handler for document embeddings."""
+class QdrantVectorDB:
+    """Store embedded document chunks in local or remote Qdrant."""
 
     def __init__(self) -> None:
-        """Initialize Milvus client and embedding model."""
         self.logger = logging.getLogger(__name__)
         self.config = config
         self._setup_embedding_model()
-        self._setup_milvus_client()
+        self._setup_qdrant_client()
 
     def _setup_embedding_model(self) -> None:
-        """
-        Initialize embedding model with adaptive chunking strategy support.
-
-        This method automatically selects the best chunking strategy for the configured
-        embedding model based on its capabilities and performance characteristics.
-
-        Model-Strategy Selection Logic:
-        ==============================
-        - BGE-M3: Prefers late chunking for better context preservation
-        - Jina v4: Uses hybrid chunking with task-specific optimization
-        - Snowflake Arctic: Uses traditional chunking optimized for speed
-        - Others: Falls back to traditional chunking
-
-        Fallback Mechanisms:
-        ===================
-        If the preferred strategy fails, the system automatically falls back to
-        increasingly basic strategies: hybrid → traditional → error
-        """
-        try:
-            model_name = self.config.chunking.embedding_model
-            self.logger.info(f"Loading embedding model: {model_name}")
-
-            # Determine and initialize chunking strategy
-            preferred_strategy, fallback_strategies = (
-                self._determine_chunking_strategies(model_name)
-            )
-            self.chunking_strategy, self.strategy_used = (
-                self._initialize_chunking_strategy(
-                    model_name, preferred_strategy, fallback_strategies
-                )
-            )
-
-            # Keep legacy late_chunking for backward compatibility
-            self.late_chunking = LateChunkingProcessor()
-
-            # Load sentence transformer model
-            self._load_sentence_transformer(model_name)
-
-        except Exception as e:
-            self.logger.error(f"Failed to setup embedding model: {e}")
-            raise
-
-    def _determine_chunking_strategies(self, model_name: str) -> tuple[str, list[str]]:
-        """Determine preferred and fallback chunking strategies for a model."""
-        model_lower = model_name.lower()
-
-        if "bge-m3" in model_lower:
-            self.logger.info(
-                "Using late chunking for BGE-M3 (optimal for Japanese context)"
-            )
-            return "late", ["hybrid", "traditional"]
-        elif "jina-embeddings-v4" in model_lower:
-            self.logger.info("Using hybrid chunking for Jina v4 (quantization-aware)")
-            return "hybrid", ["traditional"]
-        elif "snowflake" in model_lower:
-            self.logger.info(
-                "Using traditional chunking for Snowflake Arctic (speed-optimized)"
-            )
-            return "traditional", ["hybrid"]
-        else:
-            self.logger.info(
-                f"Using traditional chunking for {model_name} (safe default)"
-            )
-            return "traditional", ["hybrid"]
-
-    def _initialize_chunking_strategy(
-        self, model_name: str, preferred_strategy: str, fallback_strategies: list[str]
-    ) -> tuple[Any, str]:  # type: ignore[misc]
-        """Initialize chunking strategy with fallback handling."""
-        from .enhanced_chunking import create_chunking_strategy
-
-        strategies_to_try = [preferred_strategy] + fallback_strategies
-
-        for strategy in strategies_to_try:
-            try:
-                # Determine task for task-aware models
-                task = (
-                    "retrieval" if "jina-embeddings-v4" in model_name.lower() else None
-                )
-
-                chunking_strategy = create_chunking_strategy(model_name, strategy, task)
-
-                if strategy != preferred_strategy:
-                    self.logger.warning(
-                        f"Preferred strategy '{preferred_strategy}' failed, "
-                        f"using fallback '{strategy}'"
-                    )
-                else:
-                    self.logger.info(
-                        f"Successfully initialized {strategy} chunking strategy"
-                    )
-
-                return chunking_strategy, strategy
-
-            except Exception as e:
-                self.logger.warning(
-                    f"Strategy '{strategy}' failed for {model_name}: {e}"
-                )
-                continue
-
-        raise RuntimeError(f"All chunking strategies failed for {model_name}")
-
-    def _load_sentence_transformer(self, model_name: str) -> None:
-        """Load SentenceTransformer model with appropriate configuration."""
+        """Load the configured embedding model and optional late chunker."""
+        model_name = self.config.chunking.embedding_model
         cache_folder = Path(self.config.docling.artifacts_path).resolve() / "embeddings"
+        cache_folder.mkdir(parents=True, exist_ok=True)
 
-        try:
-            if "jina-embeddings-v4" in model_name.lower():
-                self.embedding_model = SentenceTransformer(
-                    model_name,
-                    cache_folder=str(cache_folder),
-                    trust_remote_code=True,
-                    model_kwargs={"default_task": "retrieval"},
-                )
-            else:
-                self.embedding_model = SentenceTransformer(
-                    model_name, cache_folder=str(cache_folder)
-                )
+        self.logger.info("Loading embedding model: %s", model_name)
+        model_kwargs: dict[str, Any] = {}
+        if "jina-embeddings-v4" in model_name.lower():
+            model_kwargs["default_task"] = "retrieval"
 
-            self.logger.info(
-                f"Embedding model loaded successfully with {self.strategy_used} chunking strategy"
+        self.embedding_model = SentenceTransformer(
+            model_name,
+            cache_folder=str(cache_folder),
+            model_kwargs=model_kwargs,
+            trust_remote_code="jina-embeddings-v4" in model_name.lower(),
+        )
+        dimension = self.embedding_model.get_embedding_dimension()
+        if dimension is None:
+            raise RuntimeError(
+                f"Could not determine embedding dimension for {model_name}"
             )
-
-        except Exception as e:
-            self.logger.warning(f"Failed to load SentenceTransformer directly: {e}")
-            self.embedding_model = None
-            self.logger.info("Will use chunking strategy for all operations")
-
-    def _setup_milvus_client(self) -> None:
-        """Connect to Milvus (Lite, Docker, or Zilliz Cloud) based on configuration."""
-        deployment_mode = self.config.database.deployment_mode
-
-        if deployment_mode == "local":
-            milvus_dir = Path(self.config.database.milvus_uri).parent
-            milvus_dir.mkdir(parents=True, exist_ok=True)
-            self.logger.info(
-                f"Using local Milvus Lite at: {self.config.database.milvus_uri}"
+        if dimension != self.config.database.embedding_dimension:
+            raise RuntimeError(
+                f"Embedding model {model_name} produces {dimension} dimensions, "
+                f"but Qdrant is configured for "
+                f"{self.config.database.embedding_dimension}. "
+                "Update the configuration or use a model-specific collection."
             )
-        elif deployment_mode == "docker":
+        self.late_chunking = (
+            LateChunkingProcessor(model_name=model_name)
+            if self.config.chunking.supports_late_chunking(model_name)
+            else None
+        )
+        self.logger.info("Embedding model loaded with dimension %d", dimension)
+
+    def _setup_qdrant_client(self) -> None:
+        """Connect to embedded persistent or remote Qdrant."""
+        if self.config.database.deployment_mode == "local":
+            Path(self.config.database.local_path).mkdir(parents=True, exist_ok=True)
+            self.client = QdrantClient(path=self.config.database.local_path)
             self.logger.info(
-                f"Connecting to Milvus Docker at: {self.config.database.milvus_uri}"
+                "Using embedded Qdrant at %s", self.config.database.local_path
             )
-            # No special setup needed, just connect to the Docker host/port
-        elif deployment_mode == "cloud":
-            self.logger.info(
-                f"Connecting to Zilliz Cloud at: {self.config.database.zilliz_cloud_uri}"
-            )
-            if self.config.database.zilliz_cluster_id:
-                self.logger.info(
-                    f"Cluster ID: {self.config.database.zilliz_cluster_id}"
-                )
         else:
-            raise ValueError(f"Unsupported deployment mode: {deployment_mode}")
-
-        try:
-            connection_params = self.config.database.get_connection_params()
-            self.logger.info(f"Connecting to Milvus ({deployment_mode} mode)...")
-            self.client = MilvusClient(**connection_params)  # type: ignore[misc]
-            self._ensure_collection()
-
-            if deployment_mode == "cloud":
-                self.logger.info("Connected to Zilliz Cloud successfully")
-            elif deployment_mode == "docker":
-                self.logger.info("Connected to Milvus Docker successfully")
-            else:
-                self.logger.info("Connected to local Milvus Lite successfully")
-
-        except Exception as e:
-            self.logger.error(
-                f"Failed to initialize Milvus client ({deployment_mode} mode): {e}"
+            self.client = QdrantClient(
+                url=self.config.database.qdrant_url,
+                api_key=self.config.database.qdrant_api_key or None,
             )
-            if deployment_mode == "cloud":
-                self.logger.error(
-                    "Check your Zilliz Cloud URI and API key configuration"
-                )
-            elif deployment_mode == "docker":
-                self.logger.error("Check your Docker container and port mapping")
-            raise
+            self.logger.info(
+                "Connected to remote Qdrant at %s", self.config.database.qdrant_url
+            )
+        self._ensure_collection()
 
     def _ensure_collection(self) -> None:
-        """Create collection if not exists with BGE-M3 schema."""
+        """Create the collection with the configured embedding dimension."""
         collection_name = self.config.database.collection_name
-
-        if self.client.has_collection(collection_name):  # type: ignore[misc]
-            self.logger.debug(f"Collection '{collection_name}' already exists")
+        if self.client.collection_exists(collection_name):
+            vectors = self.client.get_collection(collection_name).config.params.vectors
+            if not isinstance(vectors, VectorParams):
+                raise RuntimeError(
+                    f"Collection {collection_name} uses named vectors; "
+                    "this application expects one unnamed vector"
+                )
+            if vectors.size != self.config.database.embedding_dimension:
+                raise RuntimeError(
+                    f"Collection {collection_name} has {vectors.size} dimensions, "
+                    f"but the configured model expects "
+                    f"{self.config.database.embedding_dimension}. "
+                    "Reprocess into a new collection."
+                )
             return
-        self.logger.info(f"Creating collection: {collection_name}")
-        self.client.create_collection(  # type: ignore[misc]
+
+        self.client.create_collection(
             collection_name=collection_name,
-            dimension=self.config.chunking.embedding_dim,  # type: ignore[misc]
+            vectors_config=VectorParams(
+                size=self.config.database.embedding_dimension,
+                distance=Distance.COSINE,
+            ),
         )
-        self.logger.info(f"Collection '{collection_name}' created successfully")
+        self.logger.info("Created Qdrant collection %s", collection_name)
 
     def generate_embedding(self, text: str) -> list[float]:
-        """Convert text to BGE-M3 embedding vector."""
-        try:
-            embedding = self.embedding_model.encode(text, convert_to_tensor=False)  # type: ignore[misc]
-            return embedding.tolist()  # type: ignore[misc]
-        except Exception as e:
-            self.logger.error(f"Failed to generate embedding: {e}")
-            raise
+        """Convert text to an embedding vector."""
+        embedding = self.embedding_model.encode(text, convert_to_tensor=False)
+        return embedding.tolist()
 
     def insert_document(
         self,
         doc_id: str,
         text_chunks: list[str],
-        metadata: Optional[dict[str, Any]] = None,
-        chunk_metadata: Optional[list[dict[str, Any]]] = None,
+        metadata: dict[str, Any] | None = None,
+        chunk_metadata: list[dict[str, Any]] | None = None,
     ) -> bool:
-        """Store document chunks with embeddings and metadata in Milvus."""
-        try:
-            collection_name = self.config.database.collection_name
-            data = []
-
-            for i, chunk in enumerate(text_chunks):
-                if not chunk.strip():
-                    continue
-
-                embedding = self.generate_embedding(chunk)
-                doc_data = {  # type: ignore[misc]
-                    "vector": embedding,
-                    "text": chunk,
-                    "document_id": doc_id,
-                    "chunk_index": i,
-                }
-
-                if metadata:
-                    doc_data.update(  # type: ignore[misc]
-                        {
-                            "file_path": metadata.get("file_path", ""),  # type: ignore[misc]
-                            "file_size": metadata.get("file_size", 0),  # type: ignore[misc]
-                            "processed_at": metadata.get("processed_at", ""),  # type: ignore[misc]
-                            "processing_time": metadata.get("processing_time", 0.0),  # type: ignore[misc]
-                        }
-                    )
-                if chunk_metadata and i < len(chunk_metadata):  # type: ignore[misc]
-                    chunk_meta = chunk_metadata[i]  # type: ignore[misc]
-                    doc_data.update(  # type: ignore[misc]
-                        {
-                            "has_images": chunk_meta.get("has_images", False),  # type: ignore[misc]
-                            "num_chunk_images": len(chunk_meta.get("images", [])),  # type: ignore[misc]
-                        }
-                    )
-
-                    if chunk_meta.get("images"):  # type: ignore[misc]
-                        image_hashes = [img["hash"] for img in chunk_meta["images"]]  # type: ignore[misc]
-                        doc_data["image_hashes"] = image_hashes[:5]  # type: ignore[misc]
-
-                data.append(doc_data)  # type: ignore[misc]
-
-            if data:
-                result = self.client.insert(collection_name=collection_name, data=data)  # type: ignore[misc]
-                self.logger.info(
-                    f"Inserted {len(data)} chunks for document {doc_id}, "  # type: ignore[misc]
-                    f"insert_count: {result.get('insert_count', 0)}"  # type: ignore[misc]
-                )
-                return True
-            else:
-                self.logger.warning(f"No valid chunks to insert for document {doc_id}")
-                return False
-
-        except Exception as e:
-            self.logger.error(f"Failed to insert document {doc_id}: {e}")
+        """Replace a document's chunks in Qdrant."""
+        vectors = [chunk for chunk in text_chunks if chunk.strip()]
+        if not vectors:
+            self.logger.warning("No valid chunks to insert for document %s", doc_id)
             return False
+
+        points = []
+        for index, chunk in enumerate(vectors):
+            payload: dict[str, Any] = {
+                "text": chunk,
+                "document_id": doc_id,
+                "chunk_index": index,
+                "embedding_model": self.config.chunking.embedding_model,
+            }
+            if metadata:
+                payload.update(
+                    {
+                        "file_path": metadata.get("file_path", ""),
+                        "file_size": metadata.get("file_size", 0),
+                        "processed_at": metadata.get("processed_at", ""),
+                        "processing_time": metadata.get("processing_time", 0.0),
+                    }
+                )
+            if chunk_metadata and index < len(chunk_metadata):
+                images = chunk_metadata[index].get("images", [])
+                payload["has_images"] = bool(images)
+                payload["image_hashes"] = [image["hash"] for image in images[:5]]
+            points.append(
+                PointStruct(
+                    id=str(uuid.uuid4()),
+                    vector=self.generate_embedding(chunk),
+                    payload=payload,
+                )
+            )
+
+        self.delete_document(doc_id)
+        self.client.upsert(
+            collection_name=self.config.database.collection_name,
+            points=points,
+            wait=True,
+        )
+        self.logger.info("Inserted %d chunks for document %s", len(points), doc_id)
+        return True
 
     def insert_document_with_late_chunking(
         self,
         doc_id: str,
         full_document: str,
-        metadata: Optional[dict[str, Any]] = None,
+        metadata: dict[str, Any] | None = None,
         max_chunk_length: int = 800,
     ) -> bool:
-        """Store document using Late Chunking for improved context preservation."""
-        try:
-            collection_name = self.config.database.collection_name
-            chunks, chunk_embeddings = self.late_chunking.process_document(  # type: ignore[misc]
-                full_document, max_chunk_length
+        """Replace a document using token-level late chunk embeddings."""
+        if self.late_chunking is None:
+            raise RuntimeError(
+                f"Late chunking is not supported for "
+                f"{self.config.chunking.embedding_model}"
             )
 
-            data = []
-            for i, (chunk, embedding) in enumerate(zip(chunks, chunk_embeddings)):  # type: ignore[misc]
-                if not chunk.strip():
-                    continue
-                doc_data = {  # type: ignore[misc]
-                    "vector": embedding.tolist()  # type: ignore[misc]
-                    if hasattr(embedding, "tolist")  # type: ignore[misc]
-                    else list(embedding),  # type: ignore[misc]
-                    "text": chunk,
-                    "document_id": doc_id,
-                    "chunk_index": i,
-                    "chunking_method": "late_chunking",
-                }
-                if metadata:
-                    doc_data.update(  # type: ignore[misc]
-                        {
-                            "file_path": metadata.get("file_path", ""),  # type: ignore[misc]
-                            "file_size": metadata.get("file_size", 0),  # type: ignore[misc]
-                            "processed_at": metadata.get("processed_at", ""),  # type: ignore[misc]
-                            "processing_time": metadata.get("processing_time", 0.0),  # type: ignore[misc]
-                        }
-                    )
-
-                data.append(doc_data)  # type: ignore[misc]
-
-            if data:
-                result = self.client.insert(collection_name=collection_name, data=data)  # type: ignore[misc]
-                self.logger.info(
-                    f"Inserted {len(data)} Late Chunking chunks for document {doc_id}, "  # type: ignore[misc]
-                    f"insert_count: {result.get('insert_count', 0)}"  # type: ignore[misc]
-                )
-                return True
-            else:
-                self.logger.warning(f"No valid chunks to insert for document {doc_id}")
-                return False
-
-        except Exception as e:
-            self.logger.error(
-                f"Failed to insert document with Late Chunking {doc_id}: {e}"
-            )
+        chunks, chunk_embeddings = self.late_chunking.process_document(
+            full_document, max_chunk_length
+        )
+        if not chunks:
+            self.logger.warning("Late chunking produced no chunks for %s", doc_id)
             return False
+
+        points = []
+        for index, (chunk, embedding) in enumerate(
+            zip(chunks, chunk_embeddings, strict=True)
+        ):
+            if not chunk.strip():
+                continue
+            payload: dict[str, Any] = {
+                "text": chunk,
+                "document_id": doc_id,
+                "chunk_index": index,
+                "chunking_method": "late_chunking",
+                "embedding_model": self.config.chunking.embedding_model,
+            }
+            if metadata:
+                payload.update(
+                    {
+                        "file_path": metadata.get("file_path", ""),
+                        "file_size": metadata.get("file_size", 0),
+                        "processed_at": metadata.get("processed_at", ""),
+                        "processing_time": metadata.get("processing_time", 0.0),
+                        "has_images": metadata.get("has_images", False),
+                        "image_hashes": list(metadata.get("image_hashes", [])[:5]),
+                    }
+                )
+            vector = (
+                embedding.tolist() if hasattr(embedding, "tolist") else list(embedding)
+            )
+            points.append(
+                PointStruct(id=str(uuid.uuid4()), vector=vector, payload=payload)
+            )
+
+        self.delete_document(doc_id)
+        self.client.upsert(
+            collection_name=self.config.database.collection_name,
+            points=points,
+            wait=True,
+        )
+        self.logger.info(
+            "Inserted %d late-chunking vectors for document %s", len(points), doc_id
+        )
+        return True
 
     def search_similar(
-        self, query: str, limit: int = 5, document_filter: Optional[str] = None
-    ) -> list[dict[str, Any]]:  # type: ignore[misc]
-        """Find similar text chunks using embedding similarity search."""
-        try:
-            collection_name = self.config.database.collection_name
-            query_embedding = self.generate_embedding(query)
-
-            expr = None
-            if document_filter:
-                expr = f"document_id == '{document_filter}'"
-            search_kwargs = {  # type: ignore[misc]
-                "collection_name": collection_name,
-                "data": [query_embedding],
-                "limit": limit,
-                "output_fields": [
-                    "text",
-                    "document_id",
-                    "chunk_index",
-                    "file_path",
-                    "has_images",
-                    "image_hashes",
-                ],
-            }
-
-            if expr:
-                search_kwargs["filter"] = expr
-
-            results = self.client.search(**search_kwargs)  # type: ignore[misc]
-            formatted_results = []
-            for result in results[0]:  # type: ignore[misc]
-                entity = result["entity"]  # type: ignore[misc]
-                formatted_result = {  # type: ignore[misc]
-                    "text": entity["text"],  # type: ignore[misc]
-                    "document_id": entity["document_id"],  # type: ignore[misc]
-                    "chunk_index": entity["chunk_index"],  # type: ignore[misc]
-                    "file_path": entity["file_path"],  # type: ignore[misc]
-                    "similarity_score": result["distance"],  # type: ignore[misc]
-                    "has_images": entity.get("has_images", False),  # type: ignore[misc]
-                }
-
-                if entity.get("image_hashes"):  # type: ignore[misc]
-                    formatted_result["image_hashes"] = entity["image_hashes"]  # type: ignore[misc]
-
-                formatted_results.append(formatted_result)  # type: ignore[misc]
-
-            return formatted_results  # type: ignore[misc]
-
-        except Exception as e:
-            self.logger.error(f"Failed to search similar chunks: {e}")
-            return []  # type: ignore[misc]
-
-    def get_collection_stats(self) -> dict[str, Any]:  # type: ignore[misc]
-        """Return basic collection information and status."""
-        try:
-            collection_name = self.config.database.collection_name
-
-            if not self.client.has_collection(collection_name):  # type: ignore[misc]
-                return {"exists": False}  # type: ignore[misc]
-
-            stats = {  # type: ignore[misc]
-                "exists": True,
-                "name": collection_name,
-                "database_path": self.config.database.milvus_uri,
-            }
-
-            return stats  # type: ignore[misc]
-
-        except Exception as e:
-            self.logger.error(f"Failed to get collection stats: {e}")
-            return {"exists": False, "error": str(e)}  # type: ignore[misc]
-
-    def delete_document(self, doc_id: str) -> bool:
-        """Remove all chunks belonging to specified document."""
-        try:
-            collection_name = self.config.database.collection_name
-
-            self.client.delete(  # type: ignore[misc]
-                collection_name=collection_name,
-                filter=f'document_id == "{doc_id}"',
+        self, query: str, limit: int = 5, document_filter: str | None = None
+    ) -> list[dict[str, Any]]:
+        """Find similar text chunks using cosine similarity."""
+        query_filter = None
+        if document_filter:
+            query_filter = Filter(
+                must=[
+                    FieldCondition(
+                        key="document_id",
+                        match=MatchValue(value=document_filter),
+                    )
+                ]
             )
 
-            self.logger.info(f"Deleted document {doc_id} from collection")
-            return True
+        response = self.client.query_points(
+            collection_name=self.config.database.collection_name,
+            query=self.generate_embedding(query),
+            query_filter=query_filter,
+            limit=limit,
+            with_payload=True,
+        )
+        return [
+            {
+                "text": result.payload.get("text", ""),
+                "document_id": result.payload.get("document_id", ""),
+                "chunk_index": result.payload.get("chunk_index", 0),
+                "file_path": result.payload.get("file_path", ""),
+                "similarity_score": result.score,
+                "has_images": result.payload.get("has_images", False),
+                "image_hashes": result.payload.get("image_hashes", []),
+            }
+            for result in response.points
+            if result.payload is not None
+        ]
 
-        except Exception as e:
-            self.logger.error(f"Failed to delete document {doc_id}: {e}")
-            return False
+    def get_collection_stats(self) -> dict[str, Any]:
+        """Return collection existence, count, and location."""
+        collection_name = self.config.database.collection_name
+        exists = self.client.collection_exists(collection_name)
+        if not exists:
+            return {"exists": False}
+        count = self.client.count(
+            collection_name=collection_name,
+            exact=True,
+        ).count
+        return {
+            "exists": True,
+            "name": collection_name,
+            "database_path": self.config.database.get_connection_uri(),
+            "vectors_count": count,
+            "total_entities": count,
+        }
+
+    def delete_document(self, doc_id: str) -> bool:
+        """Remove all chunks belonging to a document."""
+        self.client.delete(
+            collection_name=self.config.database.collection_name,
+            points_selector=FilterSelector(
+                filter=Filter(
+                    must=[
+                        FieldCondition(
+                            key="document_id",
+                            match=MatchValue(value=doc_id),
+                        )
+                    ]
+                )
+            ),
+            wait=True,
+        )
+        return True
 
     def close(self) -> None:
-        """Clean up Milvus client resources."""
-        try:
-            if hasattr(self, "client"):
-                self.client.close()
-                self.logger.debug("Milvus client closed")
-        except Exception as e:
-            self.logger.error(f"Error closing Milvus client: {e}")
+        """Close the Qdrant client."""
+        if hasattr(self, "client"):
+            self.client.close()

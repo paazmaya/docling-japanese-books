@@ -120,9 +120,8 @@ class TestCLIFunctionality:
         # Mock downloader behavior
         mock_instance = MagicMock()
         mock_instance.check_models_exist.return_value = {
-            "tokenizer": True,
+            "conversion": True,
             "embedding": False,
-            "vision": True,
         }
         mock_downloader.return_value = mock_instance
 
@@ -151,7 +150,10 @@ class TestCLIFunctionality:
         mock_result_failure.model_path = None
         mock_result_failure.error = "Test error"
 
-        results = {"tokenizer": mock_result_success, "embedding": mock_result_failure}
+        results = {
+            "conversion": mock_result_success,
+            "embedding": mock_result_failure,
+        }
 
         # Should not raise exceptions
         _display_download_results(console, results)
@@ -163,9 +165,8 @@ class TestCLIFunctionality:
         with patch("docling_japanese_books.cli.ModelDownloader") as mock_downloader:
             mock_instance = MagicMock()
             mock_instance.get_model_info.return_value = {
-                "tokenizer": "test-tokenizer",
+                "conversion": "test-conversion",
                 "embedding": "test-embedding",
-                "vision": "test-vision",
             }
             mock_downloader.return_value = mock_instance
 
@@ -175,8 +176,8 @@ class TestCLIFunctionality:
             assert "Models Directory" in config_text
             assert "Models to Download" in config_text
 
-    @patch("docling_japanese_books.vector_db.MilvusVectorDB")
-    def test_database_connection_test(self, mock_vector_db):
+    @patch("docling_japanese_books.cli.QdrantClient")
+    def test_database_connection_test(self, mock_qdrant_client):
         """Test database connection testing functionality."""
         from rich.console import Console
 
@@ -186,19 +187,15 @@ class TestCLIFunctionality:
 
         # Mock successful connection
         mock_instance = MagicMock()
-        mock_instance.get_collection_stats.return_value = {
-            "total_entities": 100,
-            "collection_name": "test_collection",
-        }
-        mock_vector_db.return_value = mock_instance
+        mock_qdrant_client.return_value = mock_instance
 
-        result = _test_database_connection(console, "local", "", "", "")
+        result = _test_database_connection(console, "local", "", "")
         assert result is None  # Function doesn't return boolean
 
         # Mock failed connection - should raise exception
-        mock_vector_db.side_effect = Exception("Connection failed")
+        mock_qdrant_client.side_effect = Exception("Connection failed")
         with pytest.raises(Exception, match="Connection failed"):
-            _test_database_connection(console, "local", "", "", "")
+            _test_database_connection(console, "local", "", "")
 
     def test_current_config_display(self):
         """Test current configuration display."""
@@ -211,16 +208,16 @@ class TestCLIFunctionality:
         # Should not raise exceptions
         _display_current_config(console)
 
-    def test_cloud_instructions_display(self):
-        """Test cloud setup instructions display."""
+    def test_remote_instructions_display(self):
+        """Test remote Qdrant setup instructions display."""
         from rich.console import Console
 
-        from docling_japanese_books.cli import _show_cloud_instructions
+        from docling_japanese_books.cli import _show_remote_instructions
 
         console = Console()
 
         # Should not raise exceptions
-        _show_cloud_instructions(console)
+        _show_remote_instructions(console)
 
     @patch("docling_japanese_books.cli.DocumentProcessor")
     def test_process_command_structure(self, mock_processor):

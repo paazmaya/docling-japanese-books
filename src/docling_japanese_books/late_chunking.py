@@ -12,9 +12,10 @@ This preserves cross-chunk context and improves retrieval accuracy, especially
 important for Japanese text with complex grammatical structures.
 """
 
+import importlib
 import logging
 import warnings
-from typing import Optional
+from typing import Any, Protocol, cast
 
 import numpy as np
 import torch
@@ -28,18 +29,23 @@ warnings.filterwarnings("ignore", module="FlagEmbedding")
 logger = logging.getLogger(__name__)
 
 
+class _ModelOutput(Protocol):
+    last_hidden_state: torch.Tensor
+
+
 class LateChunkingProcessor:
     """Implements Late Chunking for improved context-aware embeddings."""
 
-    def __init__(self, model_name: Optional[str] = None):
+    def __init__(self, model_name: str | None = None):
         """Initialize the Late Chunking processor.
 
         Args:
             model_name: Model to use for embeddings. Defaults to config setting.
         """
         self.model_name = model_name or config.chunking.embedding_model
-        self.model = None
-        self.tokenizer = None
+        self.model: Any = None
+        self.tokenizer: Any = None
+        self._use_flag_model = False
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     def load_model(self):
@@ -50,10 +56,11 @@ class LateChunkingProcessor:
 
             # BGE-M3 uses FlagEmbedding under the hood
             try:
-                from FlagEmbedding import BGEM3FlagModel
+                flag_embedding = importlib.import_module("FlagEmbedding")
+                bge_model = flag_embedding.BGEM3FlagModel
 
                 logger.info("Using optimized BGE-M3 implementation")
-                self.model = BGEM3FlagModel(
+                self.model = bge_model(
                     self.model_name,
                     use_fp16=torch.cuda.is_available(),
                     device=self.device,
@@ -189,7 +196,7 @@ class LateChunkingProcessor:
                 with torch.no_grad():
                     # HuggingFace transformer backend
                     if callable(self.model):
-                        model_output = self.model(**batch_inputs)
+                        model_output = cast(_ModelOutput, self.model(**batch_inputs))
                         outputs.append(model_output.last_hidden_state)
                     # FlagEmbedding/M3Embedder backend
                     elif hasattr(self.model, "encode"):
@@ -217,7 +224,7 @@ class LateChunkingProcessor:
         token_embeddings: torch.Tensor,
         span_annotations: list[tuple[int, int]],
         document: str,
-        max_length: Optional[int] = None,
+        max_length: int | None = None,
         pooling: str = "mean",
     ) -> list[np.ndarray]:
         """Perform late chunking on token embeddings.
@@ -336,7 +343,7 @@ class LateChunkingProcessor:
                         padding=True,
                     ).to(self.device)
                     with torch.no_grad():
-                        output = self.model(**inputs)
+                        output = cast(_ModelOutput, self.model(**inputs))
                         embedding = output.last_hidden_state.mean(dim=1)
                         traditional_embeddings.append(embedding.cpu().numpy()[0])
                 # FlagEmbedding/M3Embedder backend

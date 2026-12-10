@@ -12,12 +12,11 @@ from docling_japanese_books.config import config
 
 def test_config_loading():
     """Test that configuration loads correctly."""
-    assert config.docling.enable_ocr is True
-    assert config.chunking.tokenizer_model == "ibm-granite/granite-docling-258M"
+    assert config.docling.vlm_model == "ibm-granite/granite-docling-v2-2b"
     assert config.chunking.embedding_model == "BAAI/bge-m3"
     assert config.chunking.use_late_chunking is True
     assert config.database.embedding_dimension == 1024
-    assert config.database.database_type == "milvus"
+    assert config.database.database_type == "qdrant"
     assert config.processing.batch_size == 10
     assert "json" in config.output.output_formats
 
@@ -59,22 +58,16 @@ def test_output_directory_creation():
 def test_database_configuration():
     """Test database configuration settings."""
     # Test deployment mode configuration
-    assert config.database.deployment_mode in ["local", "cloud", "docker"]
+    assert config.database.deployment_mode in ["local", "remote"]
 
     # Test local database path (relative path)
     if config.database.deployment_mode == "local":
-        milvus_path = Path(config.database.milvus_uri)
-        assert str(milvus_path).startswith(".database")
-        assert milvus_path.suffix == ".db"
+        qdrant_path = Path(config.database.local_path)
+        assert str(qdrant_path).startswith(".database")
 
     # Test connection parameter generation
     connection_params = config.database.get_connection_params()
-    assert "uri" in connection_params
-
-    if config.database.deployment_mode == "cloud":
-        # Cloud mode should include token if API key is set
-        if config.database.zilliz_api_key:
-            assert "token" in connection_params
+    assert ("path" in connection_params) or ("url" in connection_params)
 
     # Check collection name is set
     assert config.database.collection_name == "docling_japanese_books"
@@ -90,7 +83,7 @@ def test_chunking_configuration():
     assert config.chunking.use_late_chunking is True
 
     # Test model configurations
-    assert "granite" in config.chunking.tokenizer_model.lower()
+    assert "granite" in config.docling.vlm_model.lower()
     assert "bge-m3" in config.chunking.embedding_model.lower()
 
 
@@ -105,17 +98,10 @@ def test_processing_configuration():
 
 def test_docling_configuration():
     """Test Docling-specific configuration."""
-    assert config.docling.enable_ocr is True
-    assert config.docling.do_table_structure is True
-    assert config.docling.do_cell_matching is True
+    assert config.docling.vlm_preset == "granite_docling_v2_2b"
+    assert config.docling.vlm_tasks == ["detailed"]
     assert config.docling.generate_page_images is True
     assert config.docling.images_scale > 0
-
-    # Test vision configuration
-    assert isinstance(config.docling.enable_vision, bool)
-    if config.docling.enable_vision:
-        assert config.docling.vision_model in ["granite"]
-        assert "granite" in config.docling.vision_model_repo_id.lower()
 
     # Test supported formats
     assert ".pdf" in config.docling.supported_formats
@@ -126,15 +112,11 @@ def test_docling_configuration():
 @mock.patch("docling_japanese_books.processor.DocumentProcessor._setup_image_processor")
 @mock.patch("docling_japanese_books.processor.DocumentProcessor._setup_chunker")
 @mock.patch("docling_japanese_books.processor.DocumentProcessor._setup_docling")
-@mock.patch("docling_japanese_books.processor.DocumentProcessor._setup_tokenizer")
-def test_processor_initialization(
-    mock_tokenizer, mock_docling, mock_chunker, mock_image, mock_vector
-):
+def test_processor_initialization(mock_docling, mock_chunker, mock_image, mock_vector):
     """Test DocumentProcessor initialization without external dependencies."""
     from docling_japanese_books.processor import DocumentProcessor
 
     # Mock all the setup methods to prevent actual initialization
-    mock_tokenizer.return_value = None
     mock_docling.return_value = None
     mock_chunker.return_value = None
     mock_image.return_value = None
@@ -144,7 +126,6 @@ def test_processor_initialization(
         DocumentProcessor()
 
         # Verify all setup methods were called
-        mock_tokenizer.assert_called_once()
         mock_docling.assert_called_once()
         mock_chunker.assert_called_once()
         mock_image.assert_called_once()
@@ -236,27 +217,24 @@ def test_model_downloader_configuration():
         model_info = downloader.get_model_info()
 
         assert isinstance(model_info, dict)
-        assert "tokenizer" in model_info
+        assert "conversion" in model_info
         assert "embedding" in model_info
-        assert "vision" in model_info
 
         # Check model paths match configuration
-        assert model_info["tokenizer"] == config.chunking.tokenizer_model
+        assert model_info["conversion"] == config.docling.vlm_model
         assert model_info["embedding"] == config.chunking.embedding_model
-        # Vision model is disabled by default
-        assert model_info["vision"] == "disabled"
 
 
-@mock.patch("docling_japanese_books.vector_db.MilvusVectorDB._setup_milvus_client")
-@mock.patch("docling_japanese_books.vector_db.MilvusVectorDB._setup_embedding_model")
+@mock.patch("docling_japanese_books.vector_db.QdrantVectorDB._setup_qdrant_client")
+@mock.patch("docling_japanese_books.vector_db.QdrantVectorDB._setup_embedding_model")
 def test_vector_db_initialization(mock_embedding, mock_client):
-    """Test MilvusVectorDB initialization without actual connections."""
-    from docling_japanese_books.vector_db import MilvusVectorDB
+    """Test QdrantVectorDB initialization without actual connections."""
+    from docling_japanese_books.vector_db import QdrantVectorDB
 
     mock_embedding.return_value = None
     mock_client.return_value = None
 
-    MilvusVectorDB()
+    QdrantVectorDB()
 
     # Verify setup methods were called
     mock_embedding.assert_called_once()
@@ -331,14 +309,14 @@ def test_config_database_uri_generation():
     try:
         config.database.deployment_mode = "local"
         uri = config.database.get_connection_uri()
-        assert uri == config.database.milvus_uri
+        assert uri == config.database.local_path
         # Local mode can use either file or HTTP URI format
         assert uri is not None and len(uri) > 0
 
         # Test connection parameters for local
         params = config.database.get_connection_params()
-        assert params["uri"] == config.database.milvus_uri
-        assert "token" not in params  # Local mode doesn't use tokens
+        assert params["path"] == config.database.local_path
+        assert "api_key" not in params
 
     finally:
         config.database.deployment_mode = original_mode
@@ -348,7 +326,7 @@ def test_config_validation():
     """Test configuration validation and constraints."""
     # Test that critical paths are relative (for portability)
     assert not Path(config.docling.artifacts_path).is_absolute()
-    assert not Path(config.database.milvus_uri).is_absolute()
+    assert not Path(config.database.local_path).is_absolute()
     assert not Path(config.output.output_base_dir).is_absolute()
 
     # Test that numeric values are within reasonable ranges

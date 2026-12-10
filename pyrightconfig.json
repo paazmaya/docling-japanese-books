@@ -1,0 +1,27 @@
+{
+  "include": [
+    "src",
+    "tests",
+    "scripts",
+    "examples"
+  ],
+  "venvPath": ".",
+  "venv": ".venv",
+  "extraPaths": [
+    "scripts"
+  ],
+  "pythonVersion": "3.14",
+  "typeCheckingMode": "strict",
+  "useLibraryCodeForTypes": true,
+  "reportMissingTypeStubs": "none",
+  "reportUnknownArgumentType": "none",
+  "reportUnknownLambdaType": "none",
+  "reportUnknownMemberType": "none",
+  "reportUnknownParameterType": "none",
+  "reportUnknownVariableType": "none",
+  "reportMissingParameterType": "none",
+  "reportPrivateUsage": "none",
+  "reportPrivateImportUsage": "warning",
+  "reportUnusedParameter": "none",
+  "reportUnusedVariable": "none"
+}

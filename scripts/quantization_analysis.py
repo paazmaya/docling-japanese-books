@@ -22,8 +22,6 @@ from pathlib import Path
 import numpy as np
 
 sys.path.append(str(Path(__file__).parent.parent / "src"))
-from docling_japanese_books.late_chunking import LateChunkingProcessor
-from docling_japanese_books.processor import DocumentProcessor
 
 
 @dataclass
@@ -99,7 +97,6 @@ class QuantizationAnalyzer:
                 description="Standard IEEE 754 32-bit floating point - baseline quality",
                 implementation_complexity="Simple",
                 supported_databases=[
-                    "Milvus",
                     "Pinecone",
                     "Weaviate",
                     "Qdrant",
@@ -115,7 +112,7 @@ class QuantizationAnalyzer:
                 compression_ratio=0.5,
                 description="IEEE 754 16-bit floating point - minimal accuracy loss",
                 implementation_complexity="Simple",
-                supported_databases=["Milvus", "Weaviate", "Qdrant", "FAISS"],
+                supported_databases=["Weaviate", "Qdrant", "FAISS"],
             ),
             "bfloat16": QuantizationMethod(
                 name="BFloat16 (Brain Float)",
@@ -125,7 +122,7 @@ class QuantizationAnalyzer:
                 compression_ratio=0.5,
                 description="Brain Float 16-bit - optimized for ML workloads, better range than float16",
                 implementation_complexity="Simple",
-                supported_databases=["Milvus", "Qdrant", "FAISS", "Weaviate"],
+                supported_databases=["Qdrant", "FAISS", "Weaviate"],
             ),
             "int8": QuantizationMethod(
                 name="INT8 Quantization",
@@ -136,7 +133,6 @@ class QuantizationAnalyzer:
                 description="8-bit integer quantization with calibration - good balance",
                 implementation_complexity="Moderate",
                 supported_databases=[
-                    "Milvus",
                     "Pinecone",
                     "Weaviate",
                     "Qdrant",
@@ -151,7 +147,7 @@ class QuantizationAnalyzer:
                 compression_ratio=0.125,
                 description="4-bit quantization - significant compression with moderate accuracy loss",
                 implementation_complexity="Moderate",
-                supported_databases=["Milvus", "Qdrant", "FAISS"],
+                supported_databases=["Qdrant", "FAISS"],
             ),
             "binary": QuantizationMethod(
                 name="Binary Quantization",
@@ -161,7 +157,7 @@ class QuantizationAnalyzer:
                 compression_ratio=0.03125,
                 description="1-bit binary - maximum compression, significant accuracy loss",
                 implementation_complexity="Moderate",
-                supported_databases=["Milvus", "Weaviate", "FAISS"],
+                supported_databases=["Qdrant", "Weaviate", "FAISS"],
             ),
             "pq8": QuantizationMethod(
                 name="Product Quantization (8-bit)",
@@ -171,7 +167,7 @@ class QuantizationAnalyzer:
                 compression_ratio=0.25,
                 description="Product Quantization with 8-bit codebooks - adaptive compression",
                 implementation_complexity="Complex",
-                supported_databases=["Milvus", "FAISS", "Qdrant"],
+                supported_databases=["FAISS", "Qdrant"],
             ),
             "sq8": QuantizationMethod(
                 name="Scalar Quantization (8-bit)",
@@ -181,7 +177,7 @@ class QuantizationAnalyzer:
                 compression_ratio=0.25,
                 description="Uniform scalar quantization - simple and effective",
                 implementation_complexity="Simple",
-                supported_databases=["Milvus", "Weaviate", "Qdrant"],
+                supported_databases=["Weaviate", "Qdrant"],
             ),
         }
 
@@ -370,7 +366,7 @@ class QuantizationAnalyzer:
 | **Precision** | 7-bit mantissa | 10-bit mantissa |
 | **ML Optimization** | ✅ Designed for neural networks | ⚠️ General purpose |
 | **Overflow Risk** | ❌ Very low | ⚠️ Higher with large embeddings |
-| **Database Support** | 🔄 Growing (Milvus 2.3+) | ✅ Widespread |
+| **Database Support** | 🔄 Qdrant-dependent | ✅ Widespread |
 | **Hardware Acceleration** | ✅ TPU, modern GPU | ✅ Most modern hardware |
 
 **For Japanese embeddings**: BFloat16 is often better due to the wide range of values in high-dimensional embeddings and better handling of the semantic relationships in dense Japanese text.
@@ -418,6 +414,9 @@ def extract_pdf_stats(pdf_dir: Path) -> dict[str, int | float]:
     Returns number of books, average pages per book, average characters per page, chunk size, and embedding dimensions.
     Chunk count is calculated using LateChunkingProcessor for each document.
     """
+    from docling_japanese_books.late_chunking import LateChunkingProcessor
+    from docling_japanese_books.processor import DocumentProcessor
+
     processor = DocumentProcessor()
     late_chunker = LateChunkingProcessor()
     pdf_files = list(pdf_dir.glob("*.pdf"))

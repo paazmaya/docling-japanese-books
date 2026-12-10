@@ -7,13 +7,22 @@ more models and provides hybrid chunking strategies for better performance.
 
 import logging
 from abc import ABC, abstractmethod
-from typing import Optional
+from typing import Any, Protocol, cast
 
 import numpy as np
 import torch
 from sentence_transformers import SentenceTransformer
 
 logger = logging.getLogger(__name__)
+
+
+class _TokenizerProtocol(Protocol):
+    def __call__(self, *args: Any, **kwargs: Any) -> Any: ...
+
+
+class _TransformerModuleProtocol(Protocol):
+    tokenizer: _TokenizerProtocol
+    auto_model: Any
 
 
 class ChunkingStrategy(ABC):
@@ -30,7 +39,7 @@ class ChunkingStrategy(ABC):
 class UniversalLateChunking(ChunkingStrategy):
     """Late chunking implementation that works with any sentence-transformer model."""
 
-    def __init__(self, model_name: str, task: Optional[str] = None):
+    def __init__(self, model_name: str, task: str | None = None):
         """Initialize with specific model.
 
         Args:
@@ -39,8 +48,10 @@ class UniversalLateChunking(ChunkingStrategy):
         """
         self.model_name = model_name
         self.task = task
-        self.model = None
-        self.tokenizer = None
+        self.model: SentenceTransformer | None = None
+        self.tokenizer: _TokenizerProtocol | None = None
+        self.underlying_model: Any = None
+        self._supports_token_level = False
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     def load_model(self):
@@ -66,18 +77,12 @@ class UniversalLateChunking(ChunkingStrategy):
 
         # Try to get access to underlying transformer for token embeddings
         try:
-            if hasattr(self.model, "_modules") and "0" in self.model._modules:
-                transformer_module = self.model._modules["0"]
-                if hasattr(transformer_module, "auto_model"):
-                    self.tokenizer = transformer_module.tokenizer
-                    self.underlying_model = transformer_module.auto_model
-                    self._supports_token_level = True
-                    logger.info("Token-level embeddings available")
-                else:
-                    self._supports_token_level = False
-                    logger.warning(
-                        "Token-level embeddings not available, using sentence-level fallback"
-                    )
+            transformer_module = cast(_TransformerModuleProtocol, self.model[0])
+            if hasattr(transformer_module, "auto_model"):
+                self.tokenizer = transformer_module.tokenizer
+                self.underlying_model = transformer_module.auto_model
+                self._supports_token_level = True
+                logger.info("Token-level embeddings available")
             else:
                 self._supports_token_level = False
                 logger.warning(
@@ -89,12 +94,16 @@ class UniversalLateChunking(ChunkingStrategy):
 
     def get_token_embeddings(self, document: str) -> torch.Tensor:
         """Extract token-level embeddings from document."""
+        if self.model is None:
+            raise RuntimeError("Model must be loaded before generating embeddings")
         if not self._supports_token_level:
             # Fallback to sentence-level embedding repeated for compatibility
             sentence_embedding = self.model.encode([document], convert_to_tensor=True)
             return sentence_embedding.unsqueeze(1)  # Add sequence dimension
 
         # True token-level extraction
+        if self.tokenizer is None:
+            raise RuntimeError("Tokenizer is unavailable for token-level embeddings")
         inputs = self.tokenizer(
             document,
             return_tensors="pt",
@@ -240,7 +249,7 @@ class UniversalLateChunking(ChunkingStrategy):
 class HybridChunkingStrategy(ChunkingStrategy):
     """Hybrid strategy combining multiple chunking approaches."""
 
-    def __init__(self, model_name: str, strategies: list[str] = None):
+    def __init__(self, model_name: str, strategies: list[str] | None = None):
         """Initialize hybrid chunking.
 
         Args:
@@ -250,7 +259,7 @@ class HybridChunkingStrategy(ChunkingStrategy):
         self.model_name = model_name
         self.strategies = strategies or ["late", "traditional"]
         self.late_chunker = UniversalLateChunking(model_name)
-        self.model = None
+        self.model: SentenceTransformer | None = None
 
     def load_model(self):
         """Load model for traditional chunking."""
@@ -262,8 +271,10 @@ class HybridChunkingStrategy(ChunkingStrategy):
     ) -> tuple[list[str], list[np.ndarray]]:
         """Traditional chunk-first approach."""
         chunks, _ = self.late_chunker.chunk_document(document, max_chunk_length)
-        embeddings = self.model.encode(chunks)
-        return chunks, list(embeddings)
+        if self.model is None:
+            raise RuntimeError("Model must be loaded before generating embeddings")
+        embeddings = self.model.encode(chunks, convert_to_numpy=True)
+        return chunks, [np.asarray(embedding) for embedding in embeddings]
 
     def hierarchical_chunking(
         self, document: str
@@ -282,15 +293,21 @@ class HybridChunkingStrategy(ChunkingStrategy):
         all_chunks = []
         all_embeddings = []
 
-        for i, (chunk, emb) in enumerate(zip(small_chunks, small_embeddings)):
+        for i, (chunk, emb) in enumerate(
+            zip(small_chunks, small_embeddings, strict=True)
+        ):
             all_chunks.append(f"[SMALL-{i}] {chunk}")
             all_embeddings.append(emb)
 
-        for i, (chunk, emb) in enumerate(zip(medium_chunks, medium_embeddings)):
+        for i, (chunk, emb) in enumerate(
+            zip(medium_chunks, medium_embeddings, strict=True)
+        ):
             all_chunks.append(f"[MEDIUM-{i}] {chunk}")
             all_embeddings.append(emb)
 
-        for i, (chunk, emb) in enumerate(zip(large_chunks, large_embeddings)):
+        for i, (chunk, emb) in enumerate(
+            zip(large_chunks, large_embeddings, strict=True)
+        ):
             all_chunks.append(f"[LARGE-{i}] {chunk}")
             all_embeddings.append(emb)
 
@@ -321,7 +338,7 @@ class HybridChunkingStrategy(ChunkingStrategy):
 
 # Factory function for easy strategy selection
 def create_chunking_strategy(
-    model_name: str, strategy: str = "late", task: Optional[str] = None
+    model_name: str, strategy: str = "late", task: str | None = None
 ) -> ChunkingStrategy:
     """Create appropriate chunking strategy.
 

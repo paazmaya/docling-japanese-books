@@ -5,7 +5,7 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
-from .vector_db import MilvusVectorDB
+from .vector_db import QdrantVectorDB
 
 
 @click.command()
@@ -35,7 +35,7 @@ def search(query: str, limit: int, document: str) -> None:
 
     try:
         # Initialize vector database
-        vector_db = MilvusVectorDB()
+        vector_db = QdrantVectorDB()
 
         # Get collection stats
         stats = vector_db.get_collection_stats()
@@ -121,7 +121,7 @@ def stats() -> None:
     console = Console()
 
     try:
-        vector_db = MilvusVectorDB()
+        vector_db = QdrantVectorDB()
         stats = vector_db.get_collection_stats()
 
         console.print(
@@ -130,7 +130,7 @@ def stats() -> None:
                 f"📁 Database Path: [cyan]{stats.get('database_path', 'N/A')}[/cyan]\n"
                 f"📚 Collection: [green]{stats.get('name', 'N/A')}[/green]\n"
                 f"✅ Exists: [yellow]{stats.get('exists', False)}[/yellow]",
-                title="Milvus Database",
+                title="Qdrant Database",
                 border_style="blue",
             )
         )

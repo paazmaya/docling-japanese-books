@@ -2,7 +2,7 @@
 
 import os
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 from pydantic import BaseModel, Field
 
@@ -14,32 +14,21 @@ class DoclingConfig(BaseModel):
         default=".models",
         description="Local model cache directory",
     )
-    enable_ocr: bool = Field(default=True, description="OCR for text extraction")
-    enable_vision: bool = Field(
-        default=False,
-        description="Vision model for image descriptions",
+    vlm_model: str = Field(
+        default="ibm-granite/granite-docling-v2-2b",
+        description="Hugging Face repository used for end-to-end document conversion",
     )
-    do_table_structure: bool = Field(
-        default=True, description="Extract table structure"
+    vlm_preset: str = Field(
+        default="granite_docling_v2_2b",
+        description="Docling VLM preset",
     )
-    do_cell_matching: bool = Field(
-        default=True, description="Match table cells in PDFs"
+    vlm_tasks: list[str] = Field(
+        default=["detailed"],
+        description="DocLang tasks applied to each converted page",
     )
     generate_page_images: bool = Field(
         default=True,
         description="Generate page images for output",
-    )
-    vision_model: str = Field(
-        default="granite",
-        description="Vision model type",
-    )
-    vision_model_repo_id: str = Field(
-        default="ibm-granite/granite-vision-3.3-2b",
-        description="HuggingFace model ID for image descriptions",
-    )
-    vision_prompt: str = Field(
-        default="Describe this image in detail, paying special attention to any Japanese text, characters, or cultural elements. Include information about layout, visual elements, and any text content visible in the image.",
-        description="Vision model prompt optimized for Japanese content",
     )
     images_scale: float = Field(
         default=2.0, description="Image processing scale factor"
@@ -67,28 +56,24 @@ class DoclingConfig(BaseModel):
 
 
 class DatabaseConfig(BaseModel):
-    """Vector database configuration for Milvus Lite and Zilliz Cloud."""
+    """Qdrant vector database configuration for local and remote deployments."""
 
-    database_type: str = Field(default="milvus", description="Vector database type")
-    milvus_uri: str = Field(
-        default="http://localhost:19530",
-        description="Milvus Docker host URI (default port)",
+    database_type: str = Field(default="qdrant", description="Vector database type")
+    local_path: str = Field(
+        default=".database/qdrant",
+        description="Persistent embedded Qdrant storage directory",
     )
-    zilliz_cloud_uri: str = Field(
-        default_factory=lambda: os.getenv("ZILLIZ_CLOUD_URI", ""),
-        description="Zilliz Cloud endpoint URI",
+    qdrant_url: str = Field(
+        default_factory=lambda: os.getenv("QDRANT_URL", ""),
+        description="Remote Qdrant or Qdrant Cloud endpoint",
     )
-    zilliz_api_key: str = Field(
-        default_factory=lambda: os.getenv("ZILLIZ_API_KEY", ""),
-        description="Zilliz Cloud API key",
-    )
-    zilliz_cluster_id: str = Field(
-        default_factory=lambda: os.getenv("ZILLIZ_CLUSTER_ID", ""),
-        description="Zilliz Cloud cluster identifier",
+    qdrant_api_key: str = Field(
+        default_factory=lambda: os.getenv("QDRANT_API_KEY", ""),
+        description="Remote Qdrant API key",
     )
     deployment_mode: str = Field(
-        default_factory=lambda: os.getenv("MILVUS_DEPLOYMENT_MODE", "docker"),
-        description="Database deployment mode: 'local', 'docker', or 'cloud'",
+        default_factory=lambda: os.getenv("QDRANT_DEPLOYMENT_MODE", "local"),
+        description="Database deployment mode: 'local' or 'remote'",
     )
     collection_name: str = Field(
         default="docling_japanese_books", description="Vector database collection name"
@@ -97,34 +82,27 @@ class DatabaseConfig(BaseModel):
         default=1024,
         description="BGE-M3 embedding vector dimension",
     )
-    connection_timeout: int = Field(
-        default=30, description="Database connection timeout (seconds)"
-    )
-    consistency_level: str = Field(
-        default="Strong",
-        description="Milvus consistency level",
-    )
 
     def get_connection_uri(self) -> str:
         """Return connection URI for current deployment mode."""
-        if self.deployment_mode == "cloud":
-            if not self.zilliz_cloud_uri:
-                raise ValueError(
-                    "Zilliz Cloud URI is required for cloud deployment mode"
-                )
-            return self.zilliz_cloud_uri
-        else:
-            return self.milvus_uri
+        if self.deployment_mode == "remote":
+            if not self.qdrant_url:
+                raise ValueError("QDRANT_URL is required for remote deployment mode")
+            return self.qdrant_url
+        if self.deployment_mode != "local":
+            raise ValueError(
+                f"Unsupported Qdrant deployment mode: {self.deployment_mode}"
+            )
+        return self.local_path
 
     def get_connection_params(self) -> dict[str, str]:
-        """Get connection parameters for Milvus based on deployment mode."""
-        if self.deployment_mode == "cloud":
-            return {
-                "uri": self.zilliz_cloud_uri,
-                "token": self.zilliz_api_key,
-            }
-        else:
-            return {"uri": self.get_connection_uri()}
+        """Get connection parameters for Qdrant based on deployment mode."""
+        if self.deployment_mode == "remote":
+            params = {"url": self.get_connection_uri()}
+            if self.qdrant_api_key:
+                params["api_key"] = self.qdrant_api_key
+            return params
+        return {"path": self.get_connection_uri()}
 
 
 class ChunkingConfig(BaseModel):
@@ -135,10 +113,6 @@ class ChunkingConfig(BaseModel):
     fallback mechanisms and model-specific optimizations.
     """
 
-    tokenizer_model: str = Field(
-        default="ibm-granite/granite-docling-258M",
-        description="Granite Docling model for document tokenization",
-    )
     embedding_model: str = Field(
         default="BAAI/bge-m3",
         description="Primary embedding model - BGE-M3 multilingual embedding model",
@@ -276,9 +250,6 @@ class ChunkingConfig(BaseModel):
 
     def get_model_config(self, model_name: str) -> dict[str, Any]:
         """Get configuration for specific model."""
-        if not isinstance(model_name, str):
-            raise TypeError(f"model_name must be a string, got {type(model_name)}")
-
         if not model_name.strip():
             raise ValueError("model_name cannot be empty")
 
@@ -316,7 +287,7 @@ class ChunkingConfig(BaseModel):
         model_config = self.get_model_config(model_name)
         return model_config.get("supports_late_chunking", False)
 
-    def get_task_for_model(self, model_name: str) -> Optional[str]:
+    def get_task_for_model(self, model_name: str) -> str | None:
         """Get task specification for task-aware models."""
         model_config = self.get_model_config(model_name)
         return model_config.get("task")
@@ -326,7 +297,7 @@ class OutputConfig(BaseModel):
     """File output format and directory configuration."""
 
     output_formats: list[str] = Field(
-        default=["json", "markdown", "jsonl"],
+        default=["json", "markdown", "html", "jsonl"],
         description="Document export formats",
     )
     output_base_dir: str = Field(

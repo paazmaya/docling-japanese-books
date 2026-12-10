@@ -76,7 +76,7 @@ import logging
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 import numpy as np
 from sentence_transformers import SentenceTransformer
@@ -121,7 +121,7 @@ class MultiStrategyEvaluationMetrics:
     model_name: str
     strategy_name: str
     chunking_method: str
-    task: Optional[str] = None
+    task: str | None = None
     avg_cosine_similarity: float = 0.0
     std_cosine_similarity: float = 0.0
     processing_time: float = 0.0
@@ -133,7 +133,7 @@ class MultiStrategyEvaluationMetrics:
     embedding_dimension: int = 0
     strategy_supported: bool = True
     fallback_used: bool = False
-    error_message: Optional[str] = None
+    error_message: str | None = None
 
 
 @dataclass
@@ -144,7 +144,7 @@ class ComprehensiveEvaluationResults:
     model_results: dict[str, dict[str, MultiStrategyEvaluationMetrics]] = field(
         default_factory=lambda: {}
     )
-    best_overall: Optional[MultiStrategyEvaluationMetrics] = None
+    best_overall: MultiStrategyEvaluationMetrics | None = None
     best_per_model: dict[str, MultiStrategyEvaluationMetrics] = field(
         default_factory=lambda: {}
     )
@@ -297,7 +297,7 @@ class MultiStrategyEmbeddingEvaluator:
 
     def create_chunking_strategy(
         self, model_name: str, strategy: str
-    ) -> tuple[ChunkingStrategy, bool, Optional[str]]:
+    ) -> tuple[ChunkingStrategy, bool, str | None]:
         """
         Create chunking strategy for model, with fallback if needed.
 
@@ -349,7 +349,7 @@ class MultiStrategyEmbeddingEvaluator:
         document: str,
         model_name: str,
         strategy: str,
-        max_chunk_length: Optional[int] = None,
+        max_chunk_length: int | None = None,
     ) -> MultiStrategyEvaluationMetrics:
         """Evaluate a specific model-strategy combination."""
 
@@ -472,8 +472,8 @@ class MultiStrategyEmbeddingEvaluator:
     def evaluate_all_strategies(
         self,
         document: str,
-        models: Optional[list[str]] = None,
-        strategies: Optional[list[str]] = None,
+        models: list[str] | None = None,
+        strategies: list[str] | None = None,
     ) -> ComprehensiveEvaluationResults:
         """Evaluate all models with all supported strategies."""
 
@@ -679,6 +679,7 @@ class EmbeddingEvaluator:
         self, document: str, chunks: list[str], embeddings: list[Any]
     ) -> float:
         """Evaluate how well chunks preserve document context."""
+        del document
         if len(chunks) < 2:
             return 1.0  # Perfect if only one chunk
 
@@ -698,6 +699,7 @@ class EmbeddingEvaluator:
         model_type: str = "traditional",
     ) -> float:
         """Evaluate performance on Japanese-specific queries."""
+        del chunks
         similarities: list[float] = []
 
         # Load models if not loaded
@@ -1038,7 +1040,7 @@ class EmbeddingEvaluator:
         return best_model
 
     def run_comparison_study(
-        self, documents: dict[str, str], output_path: Optional[Path] = None
+        self, documents: dict[str, str], output_path: Path | None = None
     ) -> list[EvaluationResults]:
         """Run a comprehensive comparison study between embedding approaches."""
         results: list[EvaluationResults] = []
@@ -1312,8 +1314,8 @@ def _process_pdf_documents() -> dict[str, str]:
 
     try:
         documents = _process_pdf_files_with_vision(pdf_files, logger)
-    except Exception as e:
-        logger.error(f"Failed to initialize DocumentProcessor: {e}")
+    except Exception:
+        logger.exception("Failed to initialize DocumentProcessor")
 
     return documents  # type: ignore[return-value]
 

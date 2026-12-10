@@ -4,18 +4,44 @@ import base64
 import hashlib
 import logging
 import re
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Optional
+from typing import Any, TypedDict
 from urllib.parse import urlparse
 
-from docling_core.types.doc.document import (
-    DoclingDocument,
+from docling_core.types.doc.document import DoclingDocument
+from docling_core.types.doc.items.picture.picture import (
     PictureDescriptionData,
     PictureItem,
 )
 from PIL import Image
 
 from .config import config
+
+
+class ImageAnnotation(TypedDict):
+    """Serialized picture description metadata."""
+
+    model: str
+    text: str
+    confidence: float | None
+
+
+class ImageMetadata(TypedDict):
+    """Serialized metadata for an extracted picture."""
+
+    document_id: str
+    image_index: int
+    filename: str
+    file_path: str
+    relative_path: str
+    width: int
+    height: int
+    file_size: int
+    hash: str
+    caption: str
+    annotations: list[ImageAnnotation]
+    self_ref: str
 
 
 class ImageProcessor:
@@ -28,7 +54,7 @@ class ImageProcessor:
 
     def extract_and_store_images(
         self, document: DoclingDocument, doc_id: str
-    ) -> list[dict[str, str]]:
+    ) -> list[ImageMetadata]:
         """Extract images from document and store them separately.
 
         This method processes all images found in a DoclingDocument, extracts them,
@@ -56,7 +82,7 @@ class ImageProcessor:
         doc_images_dir = images_dir / doc_id
         doc_images_dir.mkdir(parents=True, exist_ok=True)
 
-        extracted_images = []
+        extracted_images: list[ImageMetadata] = []
 
         for i, picture in enumerate(document.pictures):
             try:
@@ -82,7 +108,7 @@ class ImageProcessor:
         index: int,
         output_dir: Path,
         document: DoclingDocument,
-    ) -> Optional[dict[str, str]]:
+    ) -> ImageMetadata | None:
         """Process a single picture item and save it to the filesystem.
 
         This method handles the extraction, hashing, and storage of a single image
@@ -149,18 +175,18 @@ class ImageProcessor:
                 "hash": image_hash,
                 "caption": caption,
                 "annotations": annotations,
-                "self_ref": picture.self_ref,
+                "self_ref": str(picture.self_ref),
             }
 
         except Exception as e:
             self.logger.error(f"Failed to process picture {index}: {e}")
             return None
 
-    def _extract_image_data(self, picture: PictureItem) -> Optional[bytes]:
+    def _extract_image_data(self, picture: PictureItem) -> bytes | None:
         """Extract binary image data from picture item."""
         try:
-            if hasattr(picture, "image") and hasattr(picture.image, "uri"):
-                uri = picture.image.uri
+            if picture.image is not None:
+                uri = str(picture.image.uri)
 
                 # Handle data URI (base64 encoded images)
                 if uri.startswith("data:image/"):
@@ -182,9 +208,9 @@ class ImageProcessor:
             self.logger.error(f"Failed to extract image data: {e}")
             return None
 
-    def _extract_annotations(self, picture: PictureItem) -> list[dict[str, str]]:
+    def _extract_annotations(self, picture: PictureItem) -> list[ImageAnnotation]:
         """Extract vision model annotations from picture."""
-        annotations = []
+        annotations: list[ImageAnnotation] = []
 
         try:
             for annotation in picture.annotations:
@@ -201,7 +227,9 @@ class ImageProcessor:
 
         return annotations
 
-    def create_image_manifest(self, doc_id: str, images: list[dict[str, str]]) -> None:
+    def create_image_manifest(
+        self, doc_id: str, images: Sequence[Mapping[str, Any]]
+    ) -> None:
         """Create a JSON manifest file for all images in a document."""
         images_dir = self.config.get_output_path(self.config.output.images_output_dir)
         doc_images_dir = images_dir / doc_id
@@ -232,7 +260,9 @@ class ImageProcessor:
 
         return datetime.now().isoformat()
 
-    def get_legacy_image_references_for_text(self, images: list[dict[str, str]]) -> str:
+    def get_legacy_image_references_for_text(
+        self, images: Sequence[Mapping[str, Any]]
+    ) -> str:
         """Generate text references for images that can be included in markdown."""
         if not images:
             return ""
@@ -252,7 +282,9 @@ class ImageProcessor:
 
         return "\n\n".join(references)
 
-    def analyze_japanese_content(self, annotations: list[str]) -> dict:
+    def analyze_japanese_content(
+        self, annotations: Sequence[str | ImageAnnotation]
+    ) -> dict[str, Any]:
         """Analyze annotations for Japanese content patterns."""
         if not annotations:
             return {
@@ -262,7 +294,10 @@ class ImageProcessor:
                 "content_summary": "No annotations available",
             }
 
-        all_text = " ".join(annotations)
+        all_text = " ".join(
+            annotation if isinstance(annotation, str) else annotation["text"]
+            for annotation in annotations
+        )
 
         # Japanese script detection patterns
         hiragana_count = len(re.findall(r"[\u3040-\u309F]", all_text))
@@ -304,38 +339,35 @@ class ImageProcessor:
             "content_summary": f"Analyzed {len(annotations)} image annotations",
         }
 
-    def get_image_references_for_text(self, extracted_images: list[dict]) -> str:
+    def get_image_references_for_text(
+        self, extracted_images: Sequence[Mapping[str, Any]]
+    ) -> str:
         """Generate markdown-formatted image references for text output."""
         if not extracted_images:
             return "No images found in document."
 
-        references = []
-        for img in extracted_images:
-            image_path = img["path"]
-            annotations = img.get("annotations", [])
-
-            # Create a clean reference
-            ref_lines = [f"### Image: {image_path.name}"]
-            ref_lines.append(f"**Path:** `{image_path}`")
-
-            if annotations:
-                ref_lines.append("**Descriptions:**")
-                for i, annotation in enumerate(annotations, 1):
-                    # Truncate long annotations
-                    display_annotation = (
-                        annotation[:200] + "..."
-                        if len(annotation) > 200
-                        else annotation
-                    )
-                    ref_lines.append(f"{i}. {display_annotation}")
-            else:
-                ref_lines.append("*No annotations generated*")
-
-            references.append("\n".join(ref_lines))
-
+        references = [self._format_image_reference(image) for image in extracted_images]
         return "\n\n".join(references)
 
-    def _check_japanese_indicators(self, text: str, analysis: dict[str, any]) -> None:
+    @staticmethod
+    def _format_image_reference(image: Mapping[str, Any]) -> str:
+        image_path = Path(image.get("file_path", image.get("path", "")))
+        lines = [f"### Image: {image_path.name}", f"**Path:** `{image_path}`"]
+        annotations = image.get("annotations", [])
+        if not annotations:
+            lines.append("*No annotations generated*")
+            return "\n".join(lines)
+
+        lines.append("**Descriptions:**")
+        for index, annotation in enumerate(annotations, 1):
+            text = (
+                annotation if isinstance(annotation, str) else str(annotation["text"])
+            )
+            display_text = text[:200] + "..." if len(text) > 200 else text
+            lines.append(f"{index}. {display_text}")
+        return "\n".join(lines)
+
+    def _check_japanese_indicators(self, text: str, analysis: dict[str, Any]) -> None:
         """Check text for Japanese writing system indicators."""
         japanese_indicators = [
             "japanese",
@@ -358,7 +390,7 @@ class ImageProcessor:
                 if indicator in writing_systems:
                     analysis["writing_system_detected"].append(indicator)
 
-    def _check_layout_orientation(self, text: str, analysis: dict[str, any]) -> None:
+    def _check_layout_orientation(self, text: str, analysis: dict[str, Any]) -> None:
         """Check text for layout and orientation indicators."""
         layout_indicators = [
             "vertical",
@@ -370,5 +402,6 @@ class ImageProcessor:
         if any(indicator in text.lower() for indicator in layout_indicators):
             analysis["layout_cues"] = True
 
-    def _check_cultural_elements(self, text: str, analysis: dict[str, any]) -> None:
+    def _check_cultural_elements(self, text: str, analysis: dict[str, Any]) -> None:
         """Check text for Japanese cultural elements and context."""
+        del text, analysis

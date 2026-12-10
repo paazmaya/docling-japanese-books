@@ -217,8 +217,8 @@ def generate_recommendations(results: ComparisonResults) -> list[str]:
 
     # Find best performing combinations
     successful_results: list[EvaluationResult] = []
-    for _model_name, model_results in results.items():
-        for _strategy, result in model_results.items():
+    for model_results in results.values():
+        for result in model_results.values():
             if result["success"]:
                 successful_results.append(result)
 

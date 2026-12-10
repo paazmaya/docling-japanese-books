@@ -1,897 +1,459 @@
-# Chunking Strategies: Complete Implementation Guide
+# Chunking Strategies: Complete Reference
 
-## Overview
+This guide documents how chunking and embedding fit into the Granite Docling v2
+pipeline, how the retained strategies differ, how to choose one, and how to
+interpret the evaluation artifacts.
 
-This document provides comprehensive guidance on chunking strategies for embedding models in the docling-japanese-books project. It combines theoretical analysis with practical implementation guidance, covering when to use each strategy, what alternatives exist, trade-offs involved, and how to integrate them with your existing codebase.
+## Current implementation
 
-## Current Project State
+The project separates document understanding from retrieval preparation:
 
-Based on code analysis and evaluation results:
+1. Granite Docling v2 2B converts each PDF/image page to structured DocLang.
+2. Docling deserializes DocLang into a `DoclingDocument`.
+3. `HierarchicalChunker` creates structure-aware chunks for exports.
+4. The configured production strategy creates embedding vectors.
+5. Qdrant stores chunk text, vectors, document metadata, and image references.
+6. Evaluation workflows compare alternative models and strategies without
+   changing the stored production collection.
 
-### Evaluation Results Summary
+Document conversion and retrieval are intentionally decoupled. A better OCR
+model changes document content, while a better embedding strategy changes
+retrieval quality; evaluate those dimensions separately.
 
-From `embedding_evaluation_results.json` (Latest Results):
+## Quick reference
 
-- **Jina v4**: Best Japanese-specific score (0.60) with up to 164% improvement on complex texts
-- **BGE-M3**: Perfect context preservation (1.0) but significantly slower processing (307.8s)
-- **Snowflake Arctic**: Fastest processing (0.4-1.2s), moderate Japanese performance (0.18)
-- **Traditional (all-MiniLM)**: Reliable baseline, consistent Japanese performance (0.44)
+| Strategy | Split timing | Context | Memory | Throughput | BGE-M3 | Jina v4 | Snowflake | MiniLM |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Traditional | Before embedding | Per chunk | Low | Fast | Supported | Preferred fallback | Preferred | Preferred |
+| Late | After token embedding | Whole document | High | Slow | Preferred | Approximation/fallback only | Fallback only | Fallback only |
+| Hybrid | Model dependent | Configurable | Medium | Medium | Supported | Preferred | Supported | Supported |
+| Hierarchical | Multiple passes/sizes | Multiple granularities | High | Slow | Supported | Supported | Supported | Supported |
 
-### Current Implementation Status
+The model-specific source of truth is
+`ChunkingConfig.model_specific_settings` in
+`src/docling_japanese_books/config.py`. The evaluator may use additional
+fallback behavior implemented in `enhanced_chunking.py`.
 
-- BGE-M3: Late chunking (limited by FlagEmbedding API)
-- Other models: Traditional chunking only
-- Need: Universal strategies that work across all models
+## Strategy details
 
-## Quick Reference Matrix
+### 1. Late chunking
 
-| Model                | Primary Strategy | Late Chunking Support       | Fallback Options     | Japanese Performance | Speed      | Memory Usage | Context Preservation |
-| -------------------- | ---------------- | --------------------------- | -------------------- | -------------------- | ---------- | ------------ | -------------------- |
-| **BGE-M3**           | Late             | ✅ Partial (limited by API) | Hybrid → Traditional | ⭐⭐⭐⭐⭐           | ⭐⭐       | ⭐⭐         | ⭐⭐⭐⭐⭐           |
-| **Jina v4**          | Hybrid           | ❌ Can be approximated      | Traditional          | ⭐⭐⭐⭐             | ⭐⭐⭐⭐   | ⭐⭐⭐⭐     | ⭐⭐⭐⭐             |
-| **Snowflake Arctic** | Traditional      | ❌ Can be approximated      | Hybrid               | ⭐⭐⭐               | ⭐⭐⭐⭐⭐ | ⭐⭐⭐⭐⭐   | ⭐⭐⭐               |
-| **all-MiniLM-L6-v2** | Traditional      | ❌ Limited benefit          | Hybrid               | ⭐⭐                 | ⭐⭐⭐⭐⭐ | ⭐⭐⭐⭐⭐   | ⭐⭐                 |
+Late chunking reverses the usual split-then-embed sequence:
 
-Legend: ⭐ = Poor, ⭐⭐⭐⭐⭐ = Excellent
+1. Tokenize the full document.
+2. Generate token embeddings with document-wide model context.
+3. Map chunk boundaries to token spans.
+4. Mean-pool the tokens in each span.
 
-## Detailed Strategy Analysis
+Why it is useful:
 
-### 1. Late Chunking
+- It preserves relationships across sentences and nearby chunks.
+- It is well suited to long Japanese prose, historical commentary, and queries
+  that require context from more than one adjacent passage.
+- BGE-M3 exposes the token-level data needed for the production implementation.
 
-**Philosophy**: "Understand the whole, then divide"
+Trade-offs:
 
-#### How It Works
+- The full document must be embedded, so memory use is higher.
+- Long documents may exceed practical context or memory limits.
+- Token offsets and character boundaries require validation; fallback behavior
+  must not silently return uncontextualized or truncated vectors.
+- It is not universally supported by every embedding model.
 
-```
-Full Document → Global Embeddings → Token Extraction → Chunk Boundaries → Pooled Chunk Vectors
-```
-
-#### When to Use
-
-- ✅ **Japanese text processing** (complex grammatical structures)
-- ✅ **Contextual search queries** requiring cross-chunk understanding
-- ✅ **Complex documents** with interconnected concepts
-- ✅ **Research applications** prioritizing quality over speed
-- ✅ **Small to medium documents** (< 10,000 characters)
-
-#### When NOT to Use
-
-- ❌ **High-throughput systems** (slow processing)
-- ❌ **Memory-constrained environments** (requires full document embedding)
-- ❌ **Simple keyword searches** (overkill for basic queries)
-- ❌ **Very large documents** (memory and time constraints)
-- ❌ **Models without token-level access** (falls back to approximation)
-
-#### Model Support Matrix
-
-| Model                | Support Level          | Implementation                             | Alternatives if Unavailable |
-| -------------------- | ---------------------- | ------------------------------------------ | --------------------------- |
-| **BGE-M3**           | ✅ **Native**          | Direct token embeddings                    | N/A - fully supported       |
-| **Snowflake Arctic** | ⚠️ **Approximated**    | Sentence-level with context-aware chunking | Hybrid → Traditional        |
-| **Jina v4**          | ⚠️ **Approximated**    | Task-aware with enhanced preprocessing     | Hybrid → Traditional        |
-| **all-MiniLM-L6-v2** | ❌ **Not Recommended** | Basic approximation only                   | Traditional → Hybrid        |
-
-#### Trade-offs
-
-**Advantages:**
-
-- 🎯 **Superior context preservation** - understands relationships across chunk boundaries
-- 🌏 **Excellent for Japanese** - handles complex grammar and cultural contexts
-- 🔍 **Better retrieval accuracy** - especially for nuanced queries
-- 📚 **Maintains document coherence** - chunks understand their place in the whole
-
-**Disadvantages:**
-
-- 🐌 **Slower processing** - 10-100x slower than traditional chunking
-- 💾 **Higher memory usage** - must hold full document embeddings in memory
-- 🔧 **Model dependent** - not all models expose necessary token-level access
-- 📏 **Document size limits** - practical limits based on model context windows
-
-#### Implementation Example
+Production use:
 
 ```python
-from docling_japanese_books.enhanced_chunking import create_chunking_strategy
-
-# Best case: BGE-M3 with full late chunking support
-chunker = create_chunking_strategy("BAAI/bge-m3", "late")
-chunks, embeddings = chunker.process_document(japanese_text, max_chunk_length=400)
-
-# Fallback aware: Will use approximation if needed
-chunker = create_chunking_strategy("Snowflake/snowflake-arctic-embed-l-v2.0", "late")
-# Automatically falls back to hybrid chunking with context-aware preprocessing
-```
-
----
-
-### 2. Traditional Chunking
-
-**Philosophy**: "Divide first, then understand"
-
-#### How It Works
-
-```
-Full Document → Chunk Boundaries → Individual Chunks → Embed Each Chunk → Chunk Vectors
-```
-
-#### When to Use
-
-- ✅ **High-throughput systems** (fastest processing)
-- ✅ **Production environments** (reliable and tested)
-- ✅ **Memory-constrained systems** (minimal memory overhead)
-- ✅ **Simple keyword searches** (sufficient for basic queries)
-- ✅ **Large document collections** (scales well)
-- ✅ **Development and testing** (quick iteration)
-
-#### When NOT to Use
-
-- ❌ **Complex contextual queries** (misses cross-chunk relationships)
-- ❌ **Japanese literature analysis** (loses grammatical context)
-- ❌ **Documents with strong narrative flow** (breaks coherence)
-- ❌ **Research requiring nuanced understanding** (information loss at boundaries)
-
-#### Universal Support
-
-Traditional chunking works with **ALL** embedding models - it's the most reliable fallback strategy.
-
-#### Trade-offs
-
-**Advantages:**
-
-- ⚡ **Fastest processing** - chunks processed independently, can be parallelized
-- 💾 **Minimal memory usage** - only one chunk in memory at a time
-- 🔧 **Universal compatibility** - works with any embedding model
-- 📈 **Excellent scalability** - linear scaling with document size
-- 🛡️ **Battle-tested reliability** - extensively used in production systems
-
-**Disadvantages:**
-
-- 🔗 **Context loss at boundaries** - important information may be split across chunks
-- 🎌 **Suboptimal for Japanese** - doesn't handle complex grammatical structures well
-- 🔍 **Limited retrieval quality** - misses nuanced relationships between concepts
-- 📊 **Inconsistent chunk quality** - some chunks may be more informative than others
-
-#### Implementation Example
-
-```python
-from docling_japanese_books.enhanced_chunking import create_chunking_strategy
-
-# Works with any model
-chunker = create_chunking_strategy("sentence-transformers/all-MiniLM-L6-v2", "traditional")
-chunks, embeddings = chunker.process_document(document_text, max_chunk_length=500)
-
-# Enhanced for Japanese with better sentence boundary detection
-chunker = create_chunking_strategy("BAAI/bge-m3", "traditional")
-# Still uses traditional approach but with Japanese-aware chunking
-```
-
----
-
-### 3. Hybrid Chunking
-
-**Philosophy**: "Use the best tool for each job"
-
-#### How It Works
-
-```
-Model Analysis → Strategy Selection → Fallback Chain → Adaptive Processing
-```
-
-#### When to Use
-
-- ✅ **Production systems** (balance of quality and reliability)
-- ✅ **Mixed model environments** (different models with different capabilities)
-- ✅ **Uncertain requirements** (adapts to changing needs)
-- ✅ **Development systems** (safe default with good performance)
-- ✅ **Multi-language content** (adapts per language/model combination)
-
-#### Strategy Selection Logic
-
-```python
-def select_strategy(model_name, document_type):
-    if model_supports_late_chunking(model_name) and is_complex_document(document_type):
-        return "late"
-    elif model_is_task_aware(model_name):
-        return "task_optimized_traditional"
-    else:
-        return "enhanced_traditional"
-```
-
-#### Trade-offs
-
-**Advantages:**
-
-- 🎯 **Adaptive performance** - uses best strategy for each model
-- 🛡️ **Reliable fallbacks** - graceful degradation when preferred strategy fails
-- ⚖️ **Balanced trade-offs** - good performance across multiple dimensions
-- 🔧 **Future-proof** - adapts to new models automatically
-- 📊 **Consistent results** - maintains quality across different model types
-
-**Disadvantages:**
-
-- 🧩 **Complex implementation** - more code paths to test and maintain
-- 🎲 **Strategy-dependent results** - performance varies based on automatic selection
-- 🔍 **Harder to optimize** - multiple strategies to tune
-- 📚 **Documentation complexity** - users need to understand multiple strategies
-
-#### Implementation Example
-
-```python
-from docling_japanese_books.enhanced_chunking import create_chunking_strategy
-
-# Automatically selects best strategy for each model
-chunker = create_chunking_strategy("BAAI/bge-m3", "hybrid")
-# Will use late chunking for BGE-M3
-
-chunker = create_chunking_strategy("jinaai/jina-embeddings-v4", "hybrid")
-# Will use task-aware traditional chunking for Jina v4
-
-# Explicit fallback specification
-chunker = create_chunking_strategy("unknown-model", "hybrid")
-# Will fall back to traditional chunking with warnings
-```
-
----
-
-### 4. Hierarchical Chunking
-
-**Philosophy**: "Multiple perspectives, comprehensive understanding"
-
-#### How It Works
-
-```
-Full Document → Small Chunks (200 chars) → Medium Chunks (500 chars) → Large Chunks (1000 chars)
-                     ↓                          ↓                           ↓
-              Detail Queries              Balanced Queries           Context Queries
-```
-
-#### When to Use
-
-- ✅ **Advanced search systems** (different query types need different granularities)
-- ✅ **Research applications** (comprehensive document analysis)
-- ✅ **Content discovery systems** (users don't know what they're looking for)
-- ✅ **Academic document processing** (multiple levels of detail needed)
-- ✅ **Quality-critical applications** (willing to trade resources for completeness)
-
-#### When NOT to Use
-
-- ❌ **Storage-constrained systems** (3x storage overhead)
-- ❌ **Simple applications** (overkill for basic needs)
-- ❌ **Real-time systems** (complex retrieval logic)
-- ❌ **Cost-sensitive deployments** (higher processing and storage costs)
-
-#### Trade-offs
-
-**Advantages:**
-
-- 🔍 **Query-type optimization** - different chunk sizes for different query types
-- 📊 **Better recall** - multiple chances to find relevant information
-- 🎯 **Flexible retrieval** - can adapt to user intent
-- 🧠 **Comprehensive understanding** - captures information at multiple granularities
-
-**Disadvantages:**
-
-- 💾 **Storage overhead** - 3x storage requirements (small + medium + large chunks)
-- 🔧 **Complex retrieval logic** - need sophisticated ranking and selection
-- 💰 **Higher costs** - more processing, storage, and retrieval overhead
-- ⚖️ **Ranking complexity** - how to weight results from different chunk sizes
-
-#### Implementation Example
-
-```python
-from docling_japanese_books.enhanced_chunking import create_chunking_strategy
-
-# Creates multiple chunk sizes automatically
-chunker = create_chunking_strategy("BAAI/bge-m3", "hierarchical")
-chunks, embeddings = chunker.process_document(document_text)
-
-# Results include chunks labeled with their granularity:
-# [SMALL-0] 詳細な文章..., [MEDIUM-0] より長いセクション..., [LARGE-0] 章全体...
-```
-
----
-
-## Implementation Guide
-
-### Special Model Capabilities
-
-#### OpenAI's Vector Store Chunking
-
-OpenAI supports multiple strategies in their vector stores:
-
-- **Auto-chunking**: Dynamic sizing based on content structure
-- **Static chunking**: Fixed-size with overlap
-- **Hierarchical**: Multiple granularities
-
-#### Jina v4's Quantization-Aware Training
-
-- Optimized for efficiency without quality loss
-- Task-specific embeddings (`retrieval`, `text-matching`, `code`)
-- Built-in quantization for reduced memory footprint
-
-### Integration Steps
-
-#### Step 1: Update Your Vector Database Class
-
-```python
-# In vector_db.py, replace the current embedding setup:
-from .enhanced_chunking import create_chunking_strategy
-
-class MilvusVectorDB:
-    def _setup_embedding_model(self) -> None:
-        model_name = self.config.chunking.embedding_model
-
-        # Create appropriate chunking strategy based on model capabilities
-        if "jina-embeddings-v4" in model_name:
-            self.chunking_strategy = create_chunking_strategy(
-                model_name,
-                strategy="hybrid",
-                task="retrieval"  # Task-specific optimization
-            )
-        elif "bge-m3" in model_name:
-            self.chunking_strategy = create_chunking_strategy(
-                model_name,
-                strategy="late"  # Use late chunking for BGE-M3
-            )
-        else:
-            self.chunking_strategy = create_chunking_strategy(
-                model_name,
-                strategy="traditional"  # Safe fallback
-            )
-```
-
-#### Step 2: Enhanced Configuration
-
-Update your `config.py` to include model-specific settings:
-
-```python
-class ChunkingConfig(BaseModel):
-    # ... existing fields ...
-
-    # Model-specific chunk sizes (already implemented)
-    model_specific_settings: Dict[str, Any] = Field(
-        default={
-            "BAAI/bge-m3": {
-                "preferred_strategy": "late",
-                "optimal_chunk_size": 400,
-                "fallback_strategies": ["hybrid", "traditional"]
-            },
-            "jinaai/jina-embeddings-v4": {
-                "preferred_strategy": "hybrid",
-                "optimal_chunk_size": 512,
-                "task": "retrieval",
-                "supports_quantization": True
-            },
-            "Snowflake/snowflake-arctic-embed-l-v2.0": {
-                "preferred_strategy": "traditional",
-                "optimal_chunk_size": 512,
-                "fallback_strategies": ["hybrid"]
-            }
-        }
+from docling_japanese_books.vector_db import QdrantVectorDB
+
+store = QdrantVectorDB()
+try:
+    ok = store.insert_document_with_late_chunking(
+        doc_id="document-id",
+        full_document=markdown_text,
+        metadata=metadata,
+        max_chunk_length=800,
     )
+finally:
+    store.close()
 ```
 
-#### Step 3: Update Processing Pipeline
+The normal processor calls this path for BGE-M3 because
+`ChunkingConfig.use_late_chunking` is enabled by default. Keep the traditional
+path available as an operational fallback.
 
-```python
-# In processor.py or wherever you handle document chunking:
-def process_document_chunks(self, document_text: str):
-    """Process document with model-appropriate chunking strategy."""
+### 2. Traditional chunking
 
-    # Get model-specific settings
-    model_name = self.config.chunking.embedding_model
-    model_config = self.config.chunking.get_model_config(model_name)
-    chunk_size = model_config.get("optimal_chunk_size", 500)
+Traditional chunking splits the `DoclingDocument` first and embeds each resulting
+text chunk independently.
 
-    # Use the enhanced chunking strategy
-    chunks, embeddings = self.vector_db.chunking_strategy.process_document(
-        document_text,
-        max_chunk_length=chunk_size
-    )
+Use it when:
 
-    return chunks, embeddings
+- memory is limited;
+- throughput is more important than long-range context;
+- the embedding model does not expose token-level vectors;
+- keyword-like or local passage retrieval is the main workload;
+- a stable baseline is needed for benchmarking.
+
+Japanese-aware splitting tries to respect:
+
+- Japanese sentence endings such as `。`, `！`, and `？`;
+- Western punctuation in mixed-language documents;
+- Japanese quote endings;
+- chunk overlap across sentence boundaries;
+- mixed kanji, hiragana, katakana, Latin text, and numerals.
+
+Defaults:
+
+```text
+maximum chunk size: 512 tokens
+chunk overlap:      50 tokens
+minimum length:     20 tokens
 ```
 
-### Production Configurations
+Trade-offs:
+
+- It is the fastest and most portable strategy.
+- It loses semantic relationships outside each individual chunk.
+- Boundary choices can separate names, honorifics, references, or table
+  explanations from the content they qualify.
+
+Production insertion:
 
 ```python
-# Recommended configurations for different use cases:
-PRODUCTION_CONFIGS = {
-    "quality_focused": {
-        "model": "BAAI/bge-m3",
-        "strategy": "late",
-        "chunk_size": 400,
-        "overlap": 50,
-        "use_case": "Japanese literature analysis"
-    },
-    "speed_focused": {
-        "model": "Snowflake/snowflake-arctic-embed-l-v2.0",
-        "strategy": "traditional",
-        "chunk_size": 512,
-        "overlap": 25,
-        "use_case": "High-throughput processing"
-    },
-    "balanced": {
-        "model": "jinaai/jina-embeddings-v4",
-        "strategy": "hybrid",
-        "chunk_size": 512,
-        "task": "retrieval",
-        "use_case": "General-purpose RAG"
-    }
-}
-```
-
-### Japanese-Specific Optimizations
-
-All strategies include enhanced Japanese text processing:
-
-- **Sentence-aware chunking**: Respects Japanese sentence boundaries (。！？)
-- **Honorific preservation**: Maintains politeness levels across chunks
-- **Mixed script handling**: Properly processes kanji/hiragana/katakana combinations
-- **Cultural context awareness**: Considers Japanese communication patterns
-
-### Quantization Benefits (Jina v4)
-
-To fully leverage Jina v4's quantization-aware training:
-
-```python
-# Task-specific initialization for optimal performance
-jina_retrieval = create_chunking_strategy(
-    "jinaai/jina-embeddings-v4",
-    strategy="hybrid",
-    task="retrieval"  # Optimizes for search/RAG use cases
+store.insert_document(
+    doc_id="document-id",
+    text_chunks=chunk_texts,
+    metadata=metadata,
+    chunk_metadata=chunk_metadata,
 )
-
-# Benefits:
-# - Memory efficiency: Reduced model size without quality loss
-# - Task optimization: Specialized for retrieval vs. text-matching vs. code
-# - Speed improvements: Faster inference with quantized representations
 ```
 
-### Storage Optimization with Quantization
+### 3. Hybrid chunking
 
-Based on quantization analysis for 8,900 Japanese text chunks:
+Hybrid chunking chooses a preferred strategy and falls back predictably:
 
-| Quantization Method | Storage Reduction | Accuracy Retention | Speed Improvement | Recommended Use Case |
-| ------------------- | ----------------- | ------------------ | ----------------- | -------------------- |
-| **INT8**            | 75% (17.4 MB)     | 95.0%              | 1.5x faster       | Production systems   |
-| **INT4**            | 87.5% (13.0 MB)   | 88.0%              | 2.0x faster       | High-throughput      |
-| **Binary**          | 96.9% (9.8 MB)    | 75.0%              | 3.0x faster       | Experimental         |
-| **Float16**         | 50% (26.1 MB)     | 99.0%              | 1.2x faster       | Quality-focused      |
+```text
+BGE-M3:   late -> hybrid -> traditional
+Jina v4:  hybrid -> traditional
+Snowflake: traditional -> hybrid
+MiniLM:   traditional -> hybrid
+```
 
-See `output/quantization_storage_analysis.md` for detailed implementation guidance.
+The Jina implementation can provide task-aware initialization (for example,
+`retrieval`) and does not assume that all SentenceTransformer wrappers expose
+the same token-level API.
 
----
+Use hybrid when:
 
-## Decision Framework
+- one service supports several embedding models;
+- a reliable fallback is required in production;
+- model capabilities differ across installed versions;
+- mixed queries include both semantic and local passage retrieval.
 
-### Step 1: Determine Your Primary Constraint
-
-#### Performance-Critical Applications
-
-**Priority**: Speed > Everything Else
-
-- **Recommended**: Traditional Chunking
-- **Model**: Snowflake Arctic or all-MiniLM-L6-v2
-- **Alternative**: Hybrid (if some quality needed)
-
-#### Quality-Critical Applications
-
-**Priority**: Accuracy > Speed
-
-- **Recommended**: Late Chunking
-- **Model**: BGE-M3
-- **Alternative**: Hybrid (for reliability)
-
-#### Production Systems
-
-**Priority**: Reliability + Balanced Performance
-
-- **Recommended**: Hybrid Chunking
-- **Model**: Jina v4 or BGE-M3
-- **Alternative**: Traditional (for simplicity)
-
-#### Research/Experimental
-
-**Priority**: Comprehensive Analysis
-
-- **Recommended**: Hierarchical Chunking
-- **Model**: BGE-M3 or multiple models
-- **Alternative**: Late Chunking (simpler but still high quality)
-
-### Step 2: Consider Your Content Type
-
-#### Japanese Literature/Cultural Content
-
-- **Best**: Late Chunking with BGE-M3
-- **Why**: Preserves cultural context and complex grammatical relationships
-- **Alternative**: Hybrid with Japanese-optimized preprocessing
-
-#### Technical Documentation
-
-- **Best**: Traditional or Hybrid Chunking
-- **Why**: Clear section boundaries, keyword-focused queries
-- **Alternative**: Hierarchical (if users have diverse information needs)
-
-#### Mixed Language Content
-
-- **Best**: Hybrid Chunking
-- **Why**: Adapts strategy per language/content type
-- **Alternative**: Traditional (reliable baseline)
-
-#### Conversational/Narrative Content
-
-- **Best**: Late Chunking
-- **Why**: Maintains narrative flow and speaker context
-- **Alternative**: Hierarchical (different granularities for different aspects)
-
-### Step 3: Assess Your Technical Constraints
-
-#### Memory Limitations
-
-- **Avoid**: Late Chunking, Hierarchical Chunking
-- **Use**: Traditional Chunking
-- **Consider**: Hybrid with memory-efficient fallbacks
-
-#### Processing Time Limits
-
-- **Avoid**: Late Chunking
-- **Use**: Traditional Chunking
-- **Consider**: Hybrid with speed-optimized strategies
-
-#### Storage Limitations
-
-- **Avoid**: Hierarchical Chunking
-- **Use**: Traditional or Late Chunking
-- **Consider**: Hybrid with storage-efficient configurations
-
-## Migration Strategies
-
-### From Traditional to Enhanced Chunking
-
-#### Phase 1: Add Hybrid Support
+The strategy factory is:
 
 ```python
-# Before
-chunker = LateChunkingProcessor()  # Old implementation
-
-# After
 from docling_japanese_books.enhanced_chunking import create_chunking_strategy
-chunker = create_chunking_strategy(model_name, "hybrid")  # Reliable upgrade
+
+chunker = create_chunking_strategy(
+    "jinaai/jina-embeddings-v4",
+    "hybrid",
+    task="retrieval",
+)
+chunks, embeddings = chunker.process_document(document, 512)
 ```
 
-#### Phase 2: A/B Test Advanced Strategies
+Do not hide a model failure by silently changing semantics. The evaluator
+records whether a fallback was used; production logs should do the same.
 
-```python
-# Test late chunking on subset of documents
-if document_type == "japanese_literature" and len(document) < 5000:
-    chunker = create_chunking_strategy(model_name, "late")
-else:
-    chunker = create_chunking_strategy(model_name, "hybrid")
+### 4. Hierarchical chunking
+
+Hierarchical evaluation creates several representations of the same document:
+
+```text
+200-token chunks -> fine-grained passages
+400-token chunks -> section-level passages
+800-token chunks -> chapter/context-level passages
 ```
 
-#### Phase 3: Full Strategy Optimization
+Each emitted chunk is labeled with its granularity so evaluation reports can
+distinguish retrieval behavior by size.
 
-```python
-# Use decision framework to select optimal strategy per use case
-strategy = select_strategy_for_use_case(document_type, performance_requirements, model_name)
-chunker = create_chunking_strategy(model_name, strategy)
-```
+Use it for:
 
-### Rollback Plans
+- research and A/B testing;
+- collections containing both lookup queries and broad conceptual queries;
+- deciding the production chunk size for a new corpus.
 
-Always maintain fallback capabilities:
+Do not use it as the default for large corpora without a clear requirement.
+It creates more vectors, more storage, and more insertion work.
 
-```python
-def safe_chunking_with_fallback(model_name, preferred_strategy, document):
-    strategies_to_try = [preferred_strategy, "hybrid", "traditional"]
+## Model-specific considerations
 
-    for strategy in strategies_to_try:
-        try:
-            chunker = create_chunking_strategy(model_name, strategy)
-            return chunker.process_document(document)
-        except Exception as e:
-            logger.warning(f"Strategy {strategy} failed: {e}")
-            continue
+### BGE-M3
 
-    raise RuntimeError("All chunking strategies failed")
-```
+- 1,024 dimensions.
+- Best-supported production late-chunking model in this repository.
+- Multilingual behavior is useful for historical and modern Japanese.
+- The full-document context comes with the highest memory requirement.
 
-## Testing and Validation
+### Jina Embeddings v4
 
-### Running Comparisons
+- 2,048 dimensions in the documented configuration.
+- Task-aware initialization uses `retrieval`.
+- The wrapper supports quantization-aware evaluation and hybrid/traditional
+  strategies.
+- A 2,048-dimensional collection cannot share storage with the default
+  1,024-dimensional BGE-M3 collection.
 
-Validate improvements using the provided comparison script:
+### Snowflake Arctic Embed L v2.0
+
+- 1,024 dimensions.
+- Traditional chunking is the documented preferred strategy.
+- Useful as a same-dimension comparison against BGE-M3.
+- Results from older reports should be reproduced after conversion/model
+  changes rather than treated as universal Japanese-language rankings.
+
+### MiniLM-L6-v2
+
+- 384 dimensions.
+- Lightweight baseline for traditional embedding.
+- Useful for checking whether complexity is justified.
+- Requires its own collection dimension and should not be mixed into the
+  BGE-M3 Qdrant collection.
+
+## Qdrant integration
+
+Qdrant is the only production vector store. Its Rust core is accessed with the
+Python `qdrant-client`.
+
+### Local storage
 
 ```bash
-python examples/chunking_strategy_comparison.py
+export QDRANT_DEPLOYMENT_MODE=local
+uv run docling-japanese-books process test_docs/
 ```
 
-This provides comprehensive analysis:
+The persistent directory is `.database/qdrant`. No Docker, etcd, or MinIO stack
+is required.
 
-- Processing speed comparisons across all models
-- Context preservation scores for Japanese content
-- Memory usage analysis and optimization recommendations
-- Japanese-specific performance metrics and cultural context handling
+### Remote storage
 
-### Expected Improvements
-
-Based on evaluation data and implementation:
-
-- **BGE-M3**: Maintain perfect context preservation (1.0 score), improve token-level access
-- **Jina v4**: Leverage quantization benefits, ~36% improvement on Japanese content
-- **Snowflake Arctic**: Maintain speed advantage (1.2s processing), add hybrid chunking option
-- **all-MiniLM-L6-v2**: Enhanced baseline performance with Japanese optimizations
-- **Overall**: Better model-specific optimization and graceful degradation across all models
-
-### Migration Path
-
-Systematic approach to adopting enhanced chunking strategies:
-
-#### Phase 1: Parallel Implementation
-
-- Implement enhanced chunking alongside existing code
-- No disruption to current operations
-- Allows for side-by-side comparison
-
-#### Phase 2: A/B Testing
-
-- Test with subset of documents (e.g., 10% of traffic)
-- Monitor performance metrics and quality indicators
-- Collect user feedback on retrieval quality
-
-#### Phase 3: Gradual Rollout
-
-- Increase percentage based on positive results
-- Monitor system performance and error rates
-- Fine-tune configurations based on real-world usage
-
-#### Phase 4: Full Migration
-
-- Complete transition to enhanced strategies
-- Maintain fallback capability for edge cases
-- Document lessons learned and optimize further
-
-**Key Insight**: Different models need different strategies - match the strategy to model capabilities and use case requirements.
-
-## Performance Benchmarks
-
-### Processing Speed (1000-character Japanese document)
-
-| Strategy         | BGE-M3 | Jina v4 | Snowflake Arctic | all-MiniLM-L6-v2 |
-| ---------------- | ------ | ------- | ---------------- | ---------------- |
-| **Late**         | 307.8s | N/A\*   | N/A\*            | N/A\*            |
-| **Traditional**  | 0.8s   | 4.5s    | 1.2s             | 2.0s             |
-| **Hybrid**       | 1.2s   | 3.7s    | 0.4s             | 1.5s             |
-| **Hierarchical** | 2.4s   | 1.8s    | 1.2s             | 0.9s             |
-
-\*N/A = Not natively supported, falls back to approximation  
-Note: BGE-M3 late chunking shows significant processing time due to full document embedding approach
-
-### Memory Usage (1000-character document)
-
-| Strategy         | Peak Memory | Sustained Memory | Scalability                 |
-| ---------------- | ----------- | ---------------- | --------------------------- |
-| **Late**         | 512 MB      | 128 MB           | O(n²) with document length  |
-| **Traditional**  | 64 MB       | 32 MB            | O(n) linear scaling         |
-| **Hybrid**       | 128 MB      | 64 MB            | O(n) with occasional spikes |
-| **Hierarchical** | 192 MB      | 96 MB            | O(3n) linear scaling        |
-
-### Context Preservation Score (0-1, higher is better)
-
-| Strategy         | Japanese Literature | Technical Docs | Mixed Content | Japanese-Specific Score |
-| ---------------- | ------------------- | -------------- | ------------- | ----------------------- |
-| **Late**         | 1.00                | 0.85           | 0.88          | 0.34 (BGE-M3)           |
-| **Traditional**  | 0.57                | 0.78           | 0.71          | 0.44 (all-MiniLM)       |
-| **Hybrid**       | 0.85                | 0.82           | 0.83          | 0.58 (Jina v4)          |
-| **Hierarchical** | 0.89                | 0.87           | 0.88          | 0.52 (estimated)        |
-
-Note: Japanese-Specific Scores are based on actual evaluation results from embedding_evaluation_results.json
-
-## Troubleshooting Guide
-
-### Common Issues and Solutions
-
-#### "Strategy not supported by model"
-
-**Cause**: Requested strategy requires capabilities the model doesn't have
-**Solution**:
-
-```python
-# Check model capabilities first
-from docling_japanese_books.embedding_evaluation import MultiStrategyEmbeddingEvaluator
-evaluator = MultiStrategyEmbeddingEvaluator()
-supported = evaluator.get_supported_strategies(model_name)
-print(f"Supported strategies: {supported}")
-
-# Use automatic fallback
-chunker = create_chunking_strategy(model_name, "hybrid")  # Always works
+```bash
+export QDRANT_DEPLOYMENT_MODE=remote
+export QDRANT_URL=https://your-cluster.qdrant.io
+export QDRANT_API_KEY=your-key
 ```
 
-#### "Out of memory with late chunking"
+### Collection constraints
 
-**Cause**: Document too large for available memory
-**Solutions**:
+The collection contains one unnamed vector definition with:
 
-1. **Switch to hybrid**: `create_chunking_strategy(model_name, "hybrid")`
-2. **Reduce document size**: Process in sections
-3. **Use traditional chunking**: `create_chunking_strategy(model_name, "traditional")`
+- cosine distance;
+- 1,024 dimensions by default;
+- payload fields for document/chunk identification and image metadata.
 
-#### "Poor context preservation with traditional chunking"
+At initialization the code verifies:
 
-**Cause**: Important information split across chunk boundaries
-**Solutions**:
+1. that the loaded embedding model reports the configured dimension;
+2. that an existing collection has the same dimension;
+3. that the collection does not use an incompatible named-vector layout.
 
-1. **Increase chunk overlap**: Set higher overlap percentage
-2. **Use hybrid chunking**: `create_chunking_strategy(model_name, "hybrid")`
-3. **Try hierarchical**: `create_chunking_strategy(model_name, "hierarchical")`
+Changing models without changing collections raises an explicit error.
 
-#### "Inconsistent results across models"
+### Reprocessing behavior
 
-**Cause**: Different models have different optimal strategies
-**Solution**:
+Insertion replaces a document with a delete-and-upsert workflow:
 
-```python
-# Use model-specific optimization
-def get_optimal_strategy(model_name):
-    if "bge-m3" in model_name.lower():
-        return "late"
-    elif "jina" in model_name.lower():
-        return "hybrid"
-    else:
-        return "traditional"
+1. generate and validate all new points;
+2. select and delete prior points whose `document_id` matches;
+3. upsert the replacements and wait for acknowledgement.
 
-strategy = get_optimal_strategy(model_name)
-chunker = create_chunking_strategy(model_name, strategy)
+Point generation is completed before deletion, reducing the chance that a model
+or payload error destroys the prior index. An upsert failure after deletion
+still requires a rerun. No in-place Milvus/Zilliz migration is attempted.
+
+## Japanese-specific processing
+
+The configuration includes rules for:
+
+- mixed kanji, hiragana, katakana, Latin script, and punctuation;
+- standard Japanese sentence terminators;
+- Western sentence terminators in mixed-language passages;
+- Japanese quotation endings;
+- honorific and sentence-boundary preservation;
+- image references/captions in enhanced chunks.
+
+The VLM performs OCR and structure recognition, but chunking quality still
+depends on the exported `DoclingDocument`. Inspect Markdown and JSON for a
+representative page before evaluating retrieval metrics.
+
+## Quantization reference
+
+Run:
+
+```bash
+uv run python scripts/quantization_analysis.py
 ```
 
-## Future Considerations
+The script models full-precision, float16, bfloat16, INT8, INT4, binary, PQ,
+and SQ storage. It accepts collection assumptions in code and emits a report
+based on:
 
-### Emerging Strategies
+- books and pages per book;
+- characters per page;
+- chunk size and overlap;
+- embedding dimension;
+- quantization method.
 
-- **Attention-Guided Chunking**: Use model attention patterns to determine optimal boundaries
-- **Content-Aware Chunking**: Semantic boundary detection using the embedding model itself
-- **Multi-Modal Chunking**: Coordinated chunking for documents with text and images
+Recommendations are workload-dependent:
 
-### Model Evolution
+- **Float32**: baseline for correctness and debugging.
+- **Float16/BFloat16**: first candidates for production compression.
+- **INT8/SQ8**: useful cost/throughput trade-off after recall validation.
+- **INT4/binary**: benchmark-only until representative Japanese recall proves
+  acceptable.
 
-- **Better Token Access**: More models exposing token-level embeddings for true late chunking
-- **Specialized Japanese Models**: Models trained specifically for Japanese context preservation
-- **Efficiency Improvements**: Quantization and distillation reducing late chunking overhead
+Quantization estimates do not include filesystem overhead, Qdrant indexes,
+payload storage, replicas, or application-specific filtering overhead.
 
-### Integration Opportunities
+## Choosing a strategy
 
-- **Query-Adaptive Chunking**: Select strategy based on the specific query being processed
-- **User Feedback Learning**: Adapt chunking strategy based on relevance feedback
-- **Cross-Modal Consistency**: Coordinate chunking across text, image, and audio modalities
+### Quality first
 
----
+Choose BGE-M3 late chunking when:
 
-## Visual Strategy Comparison
+- memory is available;
+- context crossing chunk boundaries matters;
+- the corpus is predominantly prose or technical narrative;
+- retrieval quality is more important than ingestion speed.
 
-The following Mermaid diagram illustrates how different chunking strategies process documents and their key characteristics:
+### Performance first
 
-```mermaid
-flowchart TD
-    A[📄 Input Document] --> B{Strategy Selection}
+Choose traditional chunking when:
 
-    B -->|Speed Priority| C[⚡ Traditional Chunking]
-    B -->|Quality Priority| D[🎯 Late Chunking]
-    B -->|Balanced/Production| E[⚖️ Hybrid Chunking]
-    B -->|Research/Analysis| F[📊 Hierarchical Chunking]
+- large batches must finish quickly;
+- documents are already short/sectioned;
+- queries usually target one local passage;
+- evaluation or operational infrastructure has constrained memory.
 
-    C --> C1[Split by Fixed Size]
-    C1 --> C2[Process Chunks Independently]
-    C2 --> C3[Individual Embeddings]
-    C3 --> C4[✅ Fast: 0.3-0.8s<br/>💾 Low Memory: 32-64MB<br/>🎌 Japanese Score: 0.44]
+### Multi-model production
 
-    D --> D1[Full Document Embedding]
-    D1 --> D2[Token-Level Analysis]
-    D2 --> D3[Context-Aware Chunking]
-    D3 --> D4[✅ High Quality: Score 1.0<br/>⏱️ Slow: 307s<br/>💾 High Memory: 128-512MB<br/>🎌 Japanese Score: 0.34*]
+Choose hybrid behavior and isolate each embedding dimension into a separate
+collection. Record the model and strategy in Qdrant payloads and evaluation
+reports.
 
-    E --> E1{Model Capabilities?}
-    E1 -->|BGE-M3| E2[Use Late Chunking]
-    E1 -->|Jina v4| E3[Task-Aware Processing]
-    E1 -->|Snowflake| E4[Enhanced Traditional]
-    E1 -->|Unknown| E5[Safe Traditional]
-    E2 --> E6[✅ Adaptive Quality<br/>⚡ Balanced Speed: 0.5-1.2s<br/>🛡️ Reliable Fallbacks]
-    E3 --> E6
-    E4 --> E6
-    E5 --> E6
+### Research
 
-    F --> F1[Small Chunks: 200 chars]
-    F --> F2[Medium Chunks: 500 chars]
-    F --> F3[Large Chunks: 1000 chars]
-    F1 --> F4[Detail Queries]
-    F2 --> F5[Balanced Queries]
-    F3 --> F6[Context Queries]
-    F4 --> F7[✅ Comprehensive Coverage<br/>💾 3x Storage Overhead<br/>🔍 Query-Adaptive Retrieval]
-    F5 --> F7
-    F6 --> F7
+Use hierarchical chunking plus the full evaluator. Test at least one Japanese
+literary/historical document and one technical/mixed-language document.
 
-    style A fill:#e1f5fe
-    style C fill:#ffebee,color:#c62828
-    style D fill:#f3e5f5,color:#7b1fa2
-    style E fill:#e8f5e8,color:#2e7d32
-    style F fill:#fff3e0,color:#ef6c00
-    style C4 fill:#ffcdd2
-    style D4 fill:#e1bee7
-    style E6 fill:#c8e6c9
-    style F7 fill:#ffe0b2
+## Running comparisons
+
+```bash
+# Existing BGE-M3 comparison entry point.
+uv run docling-japanese-books evaluate
+
+# Config/model/strategy analysis.
+uv run docling-japanese-books chunking analyze
+uv run docling-japanese-books chunking capabilities
+
+# Broader evaluation scripts.
+uv run python scripts/evaluate_all_chunking_strategies.py
+uv run python scripts/evaluate_snowflake_arctic.py
 ```
 
-### Strategy Decision Matrix
+Useful options:
 
-```mermaid
-quadrantChart
-    title Chunking Strategy Performance vs Complexity
-    x-axis Low Complexity --> High Complexity
-    y-axis Low Performance --> High Performance
-
-    quadrant-1 High Performance, High Complexity
-    quadrant-2 High Performance, Low Complexity
-    quadrant-3 Low Performance, Low Complexity
-    quadrant-4 Low Performance, High Complexity
-
-    Traditional: [0.2, 0.3]
-    Hybrid: [0.6, 0.7]
-    Late Chunking: [0.9, 0.9]
-    Hierarchical: [0.8, 0.8]
+```bash
+uv run docling-japanese-books evaluate \
+  --documents my_japanese_documents.json \
+  --output detailed_results.json \
+  --verbose
 ```
 
-### Model-Strategy Compatibility Matrix
+Persist the source document set and dependency versions with each benchmark.
+An evaluation result is reproducible only when the corpus, query set, model
+revision, chunk boundaries, and metric implementation are known.
 
-```mermaid
-gitgraph
-    commit id: "Base Models"
+## Troubleshooting
 
-    branch bge-m3
-    checkout bge-m3
-    commit id: "Native Late Chunking"
-    commit id: "Perfect Context (1.0)"
-    commit id: "Slower Processing (307s)"
+### “Strategy not supported by model”
 
-    checkout main
-    branch jina-v4
-    checkout jina-v4
-    commit id: "Task-Aware Processing"
-    commit id: "Best Japanese (0.60)"
-    commit id: "Quantization Support"
+Inspect:
 
-    checkout main
-    branch snowflake-arctic
-    checkout snowflake-arctic
-    commit id: "Speed Optimized"
-    commit id: "Fastest Processing (1.2s)"
-    commit id: "Good Balance"
-
-    checkout main
-    branch all-minilm
-    checkout all-minilm
-    commit id: "Universal Compatibility"
-    commit id: "Minimal Resources"
-    commit id: "Basic Performance"
+```bash
+uv run docling-japanese-books chunking capabilities --model MODEL
 ```
 
-\*Note: BGE-M3's Japanese score (0.34) appears lower due to different evaluation metrics in the late chunking assessment. The perfect context preservation score (1.0) indicates superior semantic understanding.
+Use hybrid or traditional fallback rather than assuming all
+SentenceTransformer wrappers expose token embeddings.
 
-## Conclusion
+### “Embedding dimension does not match”
 
-The choice of chunking strategy significantly impacts the quality and performance of your embedding system. This guide provides a framework for making informed decisions, but the optimal choice depends on your specific requirements, constraints, and content characteristics.
+Do not resize an existing vector collection. Create/reconfigure a collection
+for the model's actual dimension, then reprocess the documents.
 
-**Key Takeaways:**
+### Out of memory during late chunking
 
-1. **No Universal Best Strategy** - Different strategies excel in different scenarios
-2. **Fallback Mechanisms Are Critical** - Always have a plan when your preferred strategy fails
-3. **Model Capabilities Matter** - Match your strategy to what your model can actually do
-4. **Trade-offs Are Real** - You can't optimize for everything simultaneously
-5. **Japanese Content Is Special** - Complex languages benefit significantly from context-preserving strategies
+Options, in order:
 
-**Recommended Starting Points:**
+1. lower the document or batch size;
+2. lower the late chunk size;
+3. use traditional or hybrid chunking;
+4. run evaluation on a smaller representative subset.
 
-- **New Projects**: Start with hybrid chunking for reliability
-- **Japanese-Heavy Applications**: Invest in late chunking with BGE-M3
-- **Production Systems**: Use hybrid with comprehensive fallback chains
-- **Research Projects**: Explore hierarchical chunking for comprehensive analysis
+### Poor Japanese context preservation
 
-Remember to measure and validate your choices with your specific content and use cases - this guide provides the framework, but your data provides the answers.
+Check:
+
+- Granite v2 Markdown/JSON output before embedding;
+- sentence boundaries and quote handling;
+- chunk size and overlap;
+- whether late chunking really ran rather than a traditional fallback;
+- queries from the same Japanese register/domain as the corpus.
+
+### Inconsistent results across models
+
+Keep the document set, query set, prompt, chunk boundaries, and metrics fixed.
+Record model revision, task setting, dimension, and Qdrant collection. Compare
+raw similarities and per-query rankings, not only aggregate percentages.
+
+## Migration from older project versions
+
+### Chunking
+
+1. Reproduce current traditional results as a baseline.
+2. Enable hybrid for the same corpus.
+3. Evaluate BGE-M3 late chunking on a representative subset.
+4. Record memory, throughput, recall/ranking metrics, and fallback use.
+5. Roll out only the strategy that improves the target workload.
+
+### Vector storage
+
+There is no in-place Milvus/Zilliz to Qdrant migration:
+
+1. configure Qdrant local or remote mode;
+2. choose or create the correct-dimension collection;
+3. process source documents into Qdrant;
+4. compare a fixed search query set;
+5. retire the old index only after validating retrieval and metadata.
+
+### Rollback
+
+Keep the Qdrant collection name/version and model configuration together.
+Rollback by selecting the previous model/strategy only with a collection whose
+dimension and payload were created for that model. Do not point a previous
+model at a collection created for another dimension.
+
+## Validation checklist
+
+- Granite conversion succeeds on at least one representative Japanese page.
+- JSON, Markdown, HTML, and JSONL exports are readable.
+- JSONL parses as one JSON object per line.
+- Image hashes, captions, and descriptions survive exports and payloads.
+- Qdrant reports the expected vector dimension and count.
+- Reprocessing a document replaces rather than duplicates points.
+- Search returns expected document IDs and similarity scores.
+- Evaluation records strategy, model, dimension, query set, and fallback use.
+- All tests, Ruff checks, and the package build pass.
