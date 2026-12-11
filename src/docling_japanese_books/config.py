@@ -341,6 +341,43 @@ class ProcessingConfig(BaseModel):
     log_level: str = Field(default="INFO", description="Logging verbosity level")
 
 
+class SvgConfig(BaseModel):
+    """Optional Unlimited-SVG sidecar generation settings."""
+
+    enabled: bool = Field(
+        default=False,
+        description="Generate editable SVG sidecars for extracted pictures",
+    )
+    model: str = Field(
+        default="baidu/Unlimited-SVG",
+        description="Hugging Face model used by the isolated SVG worker",
+    )
+    worker_python: str = Field(
+        default="workers/unlimited_svg/.venv/bin/python",
+        description="Python executable from the isolated worker environment",
+    )
+    worker_script: str = Field(
+        default="workers/unlimited_svg/worker.py",
+        description="Path to the long-lived Unlimited-SVG worker",
+    )
+    timeout_seconds: float = Field(
+        default=1800.0,
+        gt=0,
+        description="Maximum time allowed for one SVG conversion",
+    )
+    temperature: float = Field(
+        default=0.0,
+        ge=0,
+        le=2,
+        description="Sampling temperature; zero uses deterministic decoding",
+    )
+    max_new_tokens: int = Field(
+        default=30000,
+        gt=0,
+        description="Maximum SVG output tokens",
+    )
+
+
 class Config(BaseModel):
     """Main configuration object combining all settings."""
 
@@ -349,6 +386,7 @@ class Config(BaseModel):
     chunking: ChunkingConfig = Field(default_factory=ChunkingConfig)
     output: OutputConfig = Field(default_factory=OutputConfig)
     processing: ProcessingConfig = Field(default_factory=ProcessingConfig)
+    svg: SvgConfig = Field(default_factory=SvgConfig)
 
     def get_output_path(self, subdirectory: str) -> Path:
         """Build full path for output subdirectory."""

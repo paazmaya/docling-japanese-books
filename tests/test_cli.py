@@ -228,6 +228,26 @@ class TestCLIFunctionality:
         result = runner.invoke(cli, ["process", "--help"])
         assert result.exit_code == 0
         assert "directory" in result.output.lower()
+        assert "--svg" in result.output
+
+    @patch("docling_japanese_books.cli.DocumentProcessor")
+    def test_process_enables_svg_only_for_invocation(self, mock_processor):
+        """The SVG flag is forwarded without mutating global configuration."""
+        from docling_japanese_books.config import config
+
+        runner = CliRunner()
+        mock_processor.return_value.discover_files.return_value = []
+        original = config.svg.enabled
+
+        with runner.isolated_filesystem():
+            result = runner.invoke(cli, ["process", ".", "--svg", "--dry-run"])
+
+        assert result.exit_code == 0
+        mock_processor.assert_called_once_with(
+            initialize_runtime=False,
+            enable_svg=True,
+        )
+        assert config.svg.enabled is original
 
     def test_download_command_structure(self):
         """Test download command structure."""

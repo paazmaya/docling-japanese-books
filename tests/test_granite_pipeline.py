@@ -57,6 +57,24 @@ def test_chunks_export_as_valid_jsonl(tmp_path: Path) -> None:
     assert records[1]["chunk_index"] == 1
 
 
+def test_svg_chunk_enhancement_uses_both_asset_types() -> None:
+    processor = DocumentProcessor.__new__(DocumentProcessor)
+    chunk_images = [
+        {
+            "hash": "abc",
+            "caption": "Diagram",
+            "annotations": [],
+            "svg_status": "success",
+            "svg_filename": "abc.svg",
+        }
+    ]
+
+    text = processor._enhance_chunk_with_images("Context", chunk_images)
+
+    assert "[Image: abc.png - Diagram]" in text
+    assert "[SVG: abc.svg]" in text
+
+
 @pytest.mark.model_smoke
 @pytest.mark.skipif(
     os.getenv("DOCLING_RUN_MODEL_SMOKE") != "1",

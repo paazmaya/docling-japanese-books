@@ -17,6 +17,7 @@ from docling_core.types.doc.items.picture.picture import (
 from PIL import Image
 
 from .config import config
+from .svg_converter import SvgWorkerClient
 
 
 class ImageAnnotation(TypedDict):
@@ -42,15 +43,24 @@ class ImageMetadata(TypedDict):
     caption: str
     annotations: list[ImageAnnotation]
     self_ref: str
+    svg_status: str
+    svg_filename: str | None
+    svg_file_path: str | None
+    svg_relative_path: str | None
+    svg_file_size: int | None
+    svg_hash: str | None
+    svg_model: str | None
+    svg_error: str | None
 
 
 class ImageProcessor:
     """Handles image extraction, storage, and annotation processing."""
 
-    def __init__(self) -> None:
+    def __init__(self, svg_client: SvgWorkerClient | None = None) -> None:
         """Initialize the image processor."""
         self.logger = logging.getLogger(__name__)
         self.config = config
+        self.svg_client = svg_client
 
     def extract_and_store_images(
         self, document: DoclingDocument, doc_id: str
@@ -163,7 +173,7 @@ class ImageProcessor:
                 else ""
             )
 
-            return {
+            metadata: ImageMetadata = {
                 "document_id": doc_id,
                 "image_index": index,
                 "filename": filename,
@@ -176,7 +186,49 @@ class ImageProcessor:
                 "caption": caption,
                 "annotations": annotations,
                 "self_ref": str(picture.self_ref),
+                "svg_status": "disabled",
+                "svg_filename": None,
+                "svg_file_path": None,
+                "svg_relative_path": None,
+                "svg_file_size": None,
+                "svg_hash": None,
+                "svg_model": None,
+                "svg_error": None,
             }
+            if self.svg_client is not None:
+                svg_filename = f"{image_hash}.svg"
+                svg_path = output_dir / svg_filename
+                metadata["svg_model"] = self.svg_client.model
+                try:
+                    result = self.svg_client.convert(image_path, svg_path)
+                    if result.success and result.svg_path is not None:
+                        metadata.update(
+                            {
+                                "svg_status": "success",
+                                "svg_filename": svg_filename,
+                                "svg_file_path": str(result.svg_path),
+                                "svg_relative_path": f"{doc_id}/{svg_filename}",
+                                "svg_file_size": result.svg_path.stat().st_size,
+                                "svg_hash": result.svg_hash,
+                            }
+                        )
+                    else:
+                        metadata["svg_status"] = "failed"
+                        metadata["svg_error"] = (
+                            result.error or "Unknown SVG conversion failure"
+                        )
+                except Exception as exc:
+                    metadata["svg_status"] = "failed"
+                    metadata["svg_error"] = f"{type(exc).__name__}: {exc}"
+
+                if metadata["svg_status"] == "failed":
+                    self.logger.warning(
+                        "SVG conversion failed for picture %s: %s",
+                        index,
+                        metadata["svg_error"],
+                    )
+
+            return metadata
 
         except Exception as e:
             self.logger.error(f"Failed to process picture {index}: {e}")
@@ -351,8 +403,24 @@ class ImageProcessor:
 
     @staticmethod
     def _format_image_reference(image: Mapping[str, Any]) -> str:
-        image_path = Path(image.get("file_path", image.get("path", "")))
-        lines = [f"### Image: {image_path.name}", f"**Path:** `{image_path}`"]
+        if image.get("svg_status") == "success" and image.get("svg_relative_path"):
+            relative_path = image["svg_relative_path"]
+            image_path = Path(str(image.get("svg_file_path") or relative_path))
+            display_format = "SVG"
+        else:
+            relative_path = image.get("relative_path", image.get("filename", ""))
+            image_path = Path(image.get("file_path", image.get("path", "")))
+            display_format = "PNG"
+
+        caption = str(image.get("caption") or f"Image {image.get('image_index', '')}")
+        lines = [
+            f"### Image: {image_path.name}",
+            f"![{caption}](../images/{relative_path})",
+            f"**Format:** {display_format}",
+            f"**Path:** `{image_path}`",
+        ]
+        if image.get("svg_status") == "failed":
+            lines.append(f"**SVG status:** failed ({image['svg_error']})")
         annotations = image.get("annotations", [])
         if not annotations:
             lines.append("*No annotations generated*")
@@ -366,6 +434,39 @@ class ImageProcessor:
             display_text = text[:200] + "..." if len(text) > 200 else text
             lines.append(f"{index}. {display_text}")
         return "\n".join(lines)
+
+    @staticmethod
+    def get_image_gallery_html(images: Sequence[Mapping[str, Any]]) -> str:
+        """Build a safe image gallery preferring valid SVG sidecars."""
+        if not images:
+            return ""
+
+        import html
+
+        items = []
+        for image in images:
+            if image.get("svg_status") == "success" and image.get("svg_relative_path"):
+                relative_path = image["svg_relative_path"]
+                image_format = "SVG"
+            else:
+                relative_path = image.get("relative_path", image.get("filename", ""))
+                image_format = "PNG fallback"
+            caption = str(
+                image.get("caption") or f"Image {image.get('image_index', '')}"
+            )
+            src = f"../images/{relative_path}"
+            items.append(
+                '<figure class="extracted-image">'
+                f'<img src="{html.escape(src, quote=True)}" '
+                f'alt="{html.escape(caption, quote=True)}">'
+                f"<figcaption>{html.escape(caption)} ({image_format})</figcaption>"
+                "</figure>"
+            )
+        return (
+            '<section class="extracted-images"><h2>Extracted Images</h2>'
+            + "".join(items)
+            + "</section>"
+        )
 
     def _check_japanese_indicators(self, text: str, analysis: dict[str, Any]) -> None:
         """Check text for Japanese writing system indicators."""

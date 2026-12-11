@@ -31,6 +31,7 @@ from rich.progress import (
 
 from .config import config
 from .image_processor import ImageAnnotation, ImageMetadata, ImageProcessor
+from .svg_converter import SvgWorkerClient
 
 
 @dataclass
@@ -41,17 +42,28 @@ class ProcessingResults:
     partial_success_count: int = 0
     failure_count: int = 0
     total_time: float = 0.0
+    svg_success_count: int = 0
+    svg_failure_count: int = 0
     errors: list[str] = field(default_factory=list)
 
 
 class DocumentProcessor:
     """Main document processor using Docling."""
 
-    def __init__(self, initialize_runtime: bool = True) -> None:
+    def __init__(
+        self,
+        initialize_runtime: bool = True,
+        enable_svg: bool | None = None,
+    ) -> None:
         """Initialize processor with preconfigured settings for Japanese documents."""
         self.logger = logging.getLogger(__name__)
         self.config = config
         self._runtime_initialized = False
+        self._svg_success_count = 0
+        self._svg_failure_count = 0
+        self._svg_enabled = (
+            self.config.svg.enabled if enable_svg is None else enable_svg
+        )
         if initialize_runtime:
             self.initialize_runtime()
         self._ensure_directories()
@@ -60,14 +72,22 @@ class DocumentProcessor:
         """Initialize model and database resources only when processing starts."""
         if self._runtime_initialized:
             return
-        self._setup_docling()
-        self._setup_chunker()
-        self._setup_vector_db()
-        self._setup_image_processor()
+        try:
+            if self._svg_enabled:
+                self._setup_svg_converter()
+            self._setup_docling()
+            self._setup_chunker()
+            self._setup_vector_db()
+            self._setup_image_processor()
+        except Exception:
+            self.close()
+            raise
         self._runtime_initialized = True
 
     def close(self) -> None:
         """Release persistent runtime resources."""
+        if hasattr(self, "svg_client"):
+            self.svg_client.close()
         if hasattr(self, "vector_db"):
             self.vector_db.close()
 
@@ -113,7 +133,9 @@ class DocumentProcessor:
     def _setup_image_processor(self) -> None:
         """Initialize image extraction and annotation processor."""
         try:
-            self.image_processor = ImageProcessor()
+            self.image_processor = ImageProcessor(
+                self.svg_client if self._svg_enabled else None
+            )
             self.logger.info("Image processor initialized")
         except ImportError as e:
             self.logger.error(f"Image processing dependencies missing: {e}")
@@ -123,6 +145,17 @@ class DocumentProcessor:
         except Exception as e:
             self.logger.error(f"Unexpected error initializing image processor: {e}")
             raise RuntimeError(f"Failed to initialize image processor: {e}") from e
+
+    def _setup_svg_converter(self) -> None:
+        """Start and validate the isolated Unlimited-SVG worker."""
+        try:
+            self.svg_client = SvgWorkerClient(self.config.svg)
+            self.svg_client.start()
+            self.logger.info("Unlimited-SVG worker initialized")
+        except Exception:
+            if hasattr(self, "svg_client"):
+                self.svg_client.close()
+            raise
 
     def _setup_docling(self) -> None:
         """Configure Docling's end-to-end Granite v2 conversion pipeline."""
@@ -201,6 +234,9 @@ class DocumentProcessor:
             self.logger.warning("No files provided for processing")
             return ProcessingResults()
 
+        self._svg_success_count = 0
+        self._svg_failure_count = 0
+
         # Validate that all files exist and are readable
         for file_path in files:
             if not file_path.exists():
@@ -231,6 +267,8 @@ class DocumentProcessor:
                 progress.update(task, advance=len(batch))
 
         results.total_time = time.time() - start_time
+        results.svg_success_count = self._svg_success_count
+        results.svg_failure_count = self._svg_failure_count
         self.logger.info(f"Processing completed in {results.total_time:.2f}s")
         return results
 
@@ -279,6 +317,12 @@ class DocumentProcessor:
             extracted_images = self.image_processor.extract_and_store_images(
                 conv_result.document, doc_filename
             )
+            self._svg_success_count += sum(
+                image.get("svg_status") == "success" for image in extracted_images
+            )
+            self._svg_failure_count += sum(
+                image.get("svg_status") == "failed" for image in extracted_images
+            )
             if extracted_images:
                 self.image_processor.create_image_manifest(
                     doc_filename, extracted_images
@@ -301,6 +345,10 @@ class DocumentProcessor:
                         "filename": img["filename"],
                         "caption": img.get("caption", ""),
                         "annotations": img.get("annotations", []),
+                        "svg_status": img.get("svg_status", "disabled"),
+                        "svg_filename": img.get("svg_filename"),
+                        "svg_hash": img.get("svg_hash"),
+                        "svg_relative_path": img.get("svg_relative_path"),
                     }
         return image_refs
 
@@ -308,22 +356,21 @@ class DocumentProcessor:
         self, chunk_text: str, chunk_images: list[dict[str, Any]]
     ) -> str:
         """Append image references and vision annotations to chunk text."""
-        enhanced_text = chunk_text
+        image_text = [self._format_chunk_image(img) for img in chunk_images]
+        return "\n".join([chunk_text, *image_text])
 
-        for img_info in chunk_images:
-            enhanced_text += f"\n[Image: {img_info['hash']}.png"
-            if img_info["caption"]:
-                enhanced_text += f" - {img_info['caption']}"
-            enhanced_text += "]"
-
-            if img_info["annotations"]:
-                for annotation in img_info["annotations"][:2]:
-                    if isinstance(annotation, dict) and "text" in annotation:
-                        enhanced_text += (
-                            f"\nImage description: {annotation['text'][:200]}"
-                        )
-
-        return enhanced_text
+    @staticmethod
+    def _format_chunk_image(img_info: dict[str, Any]) -> str:
+        lines = [f"[Image: {img_info['hash']}.png"]
+        if img_info["caption"]:
+            lines[-1] += f" - {img_info['caption']}"
+        lines[-1] += "]"
+        if img_info.get("svg_status") == "success" and img_info.get("svg_filename"):
+            lines.append(f"[SVG: {img_info['svg_filename']}]")
+        for annotation in img_info["annotations"][:2]:
+            if isinstance(annotation, dict) and "text" in annotation:
+                lines.append(f"Image description: {annotation['text'][:200]}")
+        return "\n".join(lines)
 
     def _create_enhanced_chunks(
         self, chunks: Any, extracted_images: list[ImageMetadata]
@@ -373,6 +420,19 @@ class DocumentProcessor:
             "has_images": len(extracted_images) > 0,
             "conversion_model": self.config.docling.vlm_model,
             "image_hashes": [image["hash"] for image in extracted_images],
+            "svg_hashes": [
+                image["svg_hash"]
+                for image in extracted_images
+                if image.get("svg_status") == "success" and image.get("svg_hash")
+            ],
+            "svg_status": {
+                "success": sum(
+                    image.get("svg_status") == "success" for image in extracted_images
+                ),
+                "failed": sum(
+                    image.get("svg_status") == "failed" for image in extracted_images
+                ),
+            },
         }
 
         if extracted_images:
@@ -404,8 +464,8 @@ class DocumentProcessor:
                     conv_result.document, doc_filename, extracted_images, processed_dir
                 )
             elif output_format == "html":
-                conv_result.document.save_as_html(
-                    processed_dir / f"{doc_filename}.html"
+                self._save_enhanced_html(
+                    conv_result.document, doc_filename, extracted_images, processed_dir
                 )
             elif output_format == "jsonl":
                 self._save_chunks_jsonl(
@@ -426,6 +486,23 @@ class DocumentProcessor:
         markdown_path = processed_dir / f"{doc_filename}.md"
         with markdown_path.open("w", encoding="utf-8") as f:
             f.write(markdown_content)
+
+    def _save_enhanced_html(
+        self, document, doc_filename, extracted_images, processed_dir
+    ):
+        """Export HTML and append a gallery of extracted image assets."""
+        html_path = processed_dir / f"{doc_filename}.html"
+        document.save_as_html(html_path)
+        gallery = self.image_processor.get_image_gallery_html(extracted_images)
+        if not gallery:
+            return
+
+        html_content = html_path.read_text(encoding="utf-8")
+        if "</body>" in html_content:
+            html_content = html_content.replace("</body>", f"{gallery}</body>", 1)
+        else:
+            html_content += gallery
+        html_path.write_text(html_content, encoding="utf-8")
 
     def _save_chunks_jsonl(
         self, doc_filename, chunk_texts, metadata, extracted_images, chunks_dir

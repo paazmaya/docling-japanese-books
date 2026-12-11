@@ -26,9 +26,15 @@ def setup_logging(level: str = "INFO") -> None:
     )
 
 
-def display_config_panel(console: Console, directory: Path) -> None:
+def display_config_panel(
+    console: Console,
+    directory: Path,
+    svg_enabled: bool | None = None,
+) -> None:
     """Display current configuration in formatted panel."""
     console.print()
+    if svg_enabled is None:
+        svg_enabled = config.svg.enabled
 
     # Format database connection info based on deployment mode
     db_mode = config.database.deployment_mode
@@ -53,6 +59,7 @@ def display_config_panel(console: Console, directory: Path) -> None:
             f"🧮 Embedding Model: [yellow]{config.chunking.embedding_model}[/yellow]\n"
             f"📚 Chunking Strategy: [yellow]{config.chunking.get_preferred_strategy(config.chunking.embedding_model)}[/yellow]\n"
             f"🖼️  Image Storage: [bright_cyan]{config.output.images_output_dir}[/bright_cyan]\n"
+            f"✏️  SVG Sidecars: [bright_cyan]{'enabled' if svg_enabled else 'disabled'}[/bright_cyan]\n"
             f"📊 Vector Database: [green]{db_display}[/green]\n"
             f"💾 Database: {db_path_display}\n"
             f"📝 Output Formats: [magenta]{', '.join(config.output.output_formats)}[/magenta]\n"
@@ -128,6 +135,12 @@ def display_results(results: Any, files: list[Path], console: Console) -> None: 
             console.print(f"  • {error}")
         if len(results.errors) > 5:
             console.print(f"  ... and {len(results.errors) - 5} more errors")
+    if results.svg_success_count or results.svg_failure_count:
+        console.print(
+            f"\n✏️  [bright_cyan]SVG sidecars: "
+            f"{results.svg_success_count} generated, "
+            f"{results.svg_failure_count} failed; PNGs retained[/bright_cyan]"
+        )
 
 
 @click.group()
@@ -151,7 +164,12 @@ def cli() -> None:
     is_flag=True,
     help="Show what would be processed without actually processing",
 )
-def process(directory: Path, verbose: bool, dry_run: bool) -> None:
+@click.option(
+    "--svg",
+    is_flag=True,
+    help="Generate optional Unlimited-SVG sidecars for extracted pictures",
+)
+def process(directory: Path, verbose: bool, dry_run: bool, svg: bool) -> None:
     """Process documents in the specified DIRECTORY using hardcoded Docling settings.
 
     This tool processes all supported document files in the given directory
@@ -166,6 +184,7 @@ def process(directory: Path, verbose: bool, dry_run: bool) -> None:
     log_level = "DEBUG" if verbose else config.processing.log_level
     setup_logging(log_level)
     logger = logging.getLogger(__name__)
+    svg_enabled = svg or config.svg.enabled
 
     # Validate directory
     if not directory.is_dir():
@@ -173,11 +192,14 @@ def process(directory: Path, verbose: bool, dry_run: bool) -> None:
         sys.exit(1)
 
     # Display configuration
-    display_config_panel(console, directory)
+    display_config_panel(console, directory, svg_enabled)
 
     # Initialize processor
     try:
-        processor = DocumentProcessor(initialize_runtime=False)
+        processor = DocumentProcessor(
+            initialize_runtime=False,
+            enable_svg=svg_enabled,
+        )
     except Exception as e:
         logger.error(f"Failed to initialize processor: {e}")
         console.print(f"❌ [red]Error:[/red] Failed to initialize processor: {e}")

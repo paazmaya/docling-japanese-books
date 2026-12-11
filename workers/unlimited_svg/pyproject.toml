@@ -1,0 +1,20 @@
+[project]
+name = "docling-japanese-books-unlimited-svg-worker"
+version = "0.1.0"
+description = "Isolated Unlimited-SVG inference worker"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "torch==2.6.0",
+  "torchvision==0.21.0",
+  "transformers==4.46.3",
+  "tokenizers==0.20.3",
+  "safetensors==0.8.0",
+  "pillow==13.0.0",
+  "einops==0.8.2",
+  "addict==2.4.0",
+  "easydict==1.14",
+  "accelerate==1.16.0",
+  "requests==2.34.2",
+  "huggingface-hub==0.36.0",
+]
+

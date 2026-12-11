@@ -1,11 +1,14 @@
 """Tests for the image processing functionality."""
 
 import unittest.mock as mock
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
+from PIL import Image
 
-from docling_japanese_books.image_processor import ImageProcessor
+from docling_japanese_books.image_processor import ImageMetadata, ImageProcessor
+from docling_japanese_books.svg_converter import SvgConversionResult
 
 
 class TestImageProcessor:
@@ -46,8 +49,6 @@ class TestImageProcessor:
             processor = ImageProcessor()
 
             # Test with mock image data - use Path objects for path field
-            from pathlib import Path
-
             test_images = [
                 {
                     "hash": "abc123",
@@ -219,6 +220,97 @@ class TestImageProcessor:
             # Test with empty input
             empty_refs = processor.get_legacy_image_references_for_text([])
             assert empty_refs == ""
+
+    def test_svg_sidecar_metadata_and_png_fallback(self, tmp_path):
+        """SVG metadata is additive and failed conversion retains the PNG."""
+        processor = ImageProcessor()
+        processor.config = MagicMock()
+        processor.config.get_output_path.return_value = tmp_path
+        processor.svg_client = MagicMock()
+        processor.svg_client.model = "baidu/Unlimited-SVG"
+        output_dir = tmp_path / "book"
+        output_dir.mkdir()
+
+        png = tmp_path / "input.png"
+        Image.new("RGB", (4, 3), color="white").save(png)
+        picture = MagicMock()
+        picture.self_ref = "#/pictures/0"
+        picture.caption_text.return_value = "A chart"
+        picture.annotations = []
+
+        processor._extract_image_data = MagicMock(return_value=png.read_bytes())
+
+        def successful_conversion(image_path, output_path):
+            del image_path
+            output_path.write_text("<svg/>", encoding="utf-8")
+            return SvgConversionResult(
+                success=True,
+                svg_path=output_path,
+                svg_hash="svg-hash",
+            )
+
+        processor.svg_client.convert.side_effect = successful_conversion
+        metadata = processor._process_picture(
+            picture, "book", 0, output_dir, MagicMock()
+        )
+
+        assert metadata is not None
+        assert metadata["svg_status"] == "success"
+        assert metadata["svg_filename"].endswith(".svg")
+        assert Path(metadata["file_path"]).is_file()
+        assert Path(metadata["svg_file_path"]).is_file()
+
+        processor.svg_client.convert.side_effect = None
+        processor.svg_client.convert.return_value = SvgConversionResult(
+            success=False, error="model failure"
+        )
+        metadata = processor._process_picture(
+            picture, "book", 1, output_dir, MagicMock()
+        )
+        assert metadata is not None
+        assert metadata["svg_status"] == "failed"
+        assert Path(metadata["file_path"]).is_file()
+
+        processor.svg_client.convert.side_effect = RuntimeError("worker crashed")
+        metadata = processor._process_picture(
+            picture, "book", 2, output_dir, MagicMock()
+        )
+        assert metadata is not None
+        assert metadata["svg_status"] == "failed"
+        assert "worker crashed" in metadata["svg_error"]
+        assert Path(metadata["file_path"]).is_file()
+
+    def test_svg_reference_is_preferred_in_markdown_and_html(self):
+        image: ImageMetadata = {
+            "document_id": "book",
+            "image_index": 0,
+            "filename": "abc.png",
+            "file_path": "/output/images/book/abc.png",
+            "relative_path": "book/abc.png",
+            "width": 10,
+            "height": 10,
+            "file_size": 100,
+            "hash": "abc",
+            "caption": "A diagram",
+            "annotations": [],
+            "self_ref": "#/pictures/0",
+            "svg_status": "success",
+            "svg_filename": "abc.svg",
+            "svg_file_path": "/output/images/book/abc.svg",
+            "svg_relative_path": "book/abc.svg",
+            "svg_file_size": 50,
+            "svg_hash": "def",
+            "svg_model": "baidu/Unlimited-SVG",
+            "svg_error": None,
+        }
+        processor = ImageProcessor()
+
+        markdown = processor.get_image_references_for_text([image])
+        html = processor.get_image_gallery_html([image])
+
+        assert "../images/book/abc.svg" in markdown
+        assert "**Format:** SVG" in markdown
+        assert "../images/book/abc.svg" in html
 
 
 if __name__ == "__main__":

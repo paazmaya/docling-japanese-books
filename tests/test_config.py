@@ -11,6 +11,7 @@ from docling_japanese_books.config import (
     DoclingConfig,
     OutputConfig,
     ProcessingConfig,
+    SvgConfig,
     config,
 )
 
@@ -84,12 +85,22 @@ def test_processing_config_defaults() -> None:
     assert processing.show_progress is True
 
 
+def test_svg_config_defaults_are_opt_in() -> None:
+    svg = SvgConfig()
+
+    assert svg.enabled is False
+    assert svg.model == "baidu/Unlimited-SVG"
+    assert svg.timeout_seconds > 0
+    assert 0 <= svg.temperature <= 2
+
+
 def test_global_config_composition() -> None:
     assert isinstance(config.docling, DoclingConfig)
     assert isinstance(config.database, DatabaseConfig)
     assert isinstance(config.chunking, ChunkingConfig)
     assert isinstance(config.output, OutputConfig)
     assert isinstance(config.processing, ProcessingConfig)
+    assert isinstance(config.svg, SvgConfig)
     assert Config().get_output_path("raw") == Path("output/raw")
 
 

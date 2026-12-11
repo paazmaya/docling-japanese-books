@@ -7,7 +7,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from docling_japanese_books.config import config
+from docling_japanese_books.config import Config, config
+from docling_japanese_books.processor import DocumentProcessor
 
 
 def test_config_loading():
@@ -112,7 +113,10 @@ def test_docling_configuration():
 @mock.patch("docling_japanese_books.processor.DocumentProcessor._setup_image_processor")
 @mock.patch("docling_japanese_books.processor.DocumentProcessor._setup_chunker")
 @mock.patch("docling_japanese_books.processor.DocumentProcessor._setup_docling")
-def test_processor_initialization(mock_docling, mock_chunker, mock_image, mock_vector):
+@mock.patch("docling_japanese_books.processor.DocumentProcessor._setup_svg_converter")
+def test_processor_initialization(
+    mock_svg, mock_docling, mock_chunker, mock_image, mock_vector
+):
     """Test DocumentProcessor initialization without external dependencies."""
     from docling_japanese_books.processor import DocumentProcessor
 
@@ -130,6 +134,22 @@ def test_processor_initialization(mock_docling, mock_chunker, mock_image, mock_v
         mock_chunker.assert_called_once()
         mock_image.assert_called_once()
         mock_vector.assert_called_once()
+        mock_svg.assert_not_called()
+
+
+@mock.patch("docling_japanese_books.processor.SvgWorkerClient")
+def test_svg_runtime_is_initialized_only_when_requested(mock_client):
+    """SVG worker lifecycle is tied to explicit processing activation."""
+    processor = DocumentProcessor.__new__(DocumentProcessor)
+    processor.config = Config()
+    processor.logger = MagicMock()
+    processor._svg_enabled = True
+    processor.svg_client = mock_client.return_value
+
+    processor._setup_svg_converter()
+
+    mock_client.assert_called_once_with(processor.config.svg)
+    processor.svg_client.start.assert_called_once_with()
 
 
 def test_file_discovery_logic():

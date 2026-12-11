@@ -34,6 +34,8 @@ picture model are no longer used.
   code, and pictures.
 - SHA-256 image filenames for content-based deduplication plus per-document
   manifests and captions/descriptions.
+- Optional Unlimited-SVG sidecars for editable drawings, diagrams, and charts,
+  while retaining the original PNG as the canonical fallback.
 - Batch processing with Rich progress and explicit success/partial/failure
   counts.
 - Four embedding models and four chunking strategies for local evaluation.
@@ -53,6 +55,7 @@ flowchart LR
     C --> D[DoclingDocument]
     D --> E[JSON / Markdown / HTML]
     D --> F[Images and manifests]
+    F -->|opt-in isolated worker| GSVG[PNG + editable SVG]
     D --> G[Docling hierarchical chunks]
     G --> H[Embedding model]
     H --> I[(Qdrant)]
@@ -68,6 +71,8 @@ flowchart LR
 - About 6 GB of model storage for Granite Docling v2 2B in bfloat16, plus
   storage for the selected embedding model
 - Apple Silicon, CUDA, or CPU capacity supported by Docling's VLM engines
+- Optional SVG generation: x86-64 Linux with an NVIDIA BF16-capable GPU and
+  Python 3.12 worker environment
 
 The default backend is Docling `AUTO_INLINE`. On Apple Silicon, supported
 models use MLX when available; otherwise Docling selects Transformers. The
@@ -92,6 +97,14 @@ uv run docling-japanese-books download
 
 Models are cached below `.models/`. Use `--force` to refresh them.
 
+Unlimited-SVG is not part of the main dependency environment because it
+requires isolated Torch and Transformers versions. To enable the optional
+SVG path, prepare its worker environment separately:
+
+```bash
+uv sync --project workers/unlimited_svg --python 3.12
+```
+
 ### Model inventory
 
 | Role | Model | Dimension / size | Notes |
@@ -113,6 +126,17 @@ Process all supported documents below a directory:
 ```bash
 uv run docling-japanese-books process test_docs/
 ```
+
+Generate editable SVG sidecars for extracted pictures with the isolated
+Unlimited-SVG worker:
+
+```bash
+uv run docling-japanese-books process test_docs/ --svg
+```
+
+This is disabled by default and currently requires x86-64 Linux with a
+BF16-capable NVIDIA GPU. A missing worker, GPU, timeout, or invalid model output
+does not delete the PNG or fail the containing document.
 
 Preview discovery without conversion:
 
@@ -167,6 +191,7 @@ output/
 └── images/
     └── document/
         ├── <sha256>.png
+        ├── <sha256>.svg  # present only after successful --svg conversion
         └── document_manifest.json
 ```
 
@@ -196,6 +221,25 @@ PDFs and images use `VlmPipeline` with the
 This single pass replaces separate OCR, table extraction, and picture-caption
 models. Other configured office/web formats continue to use Docling's format
 backends.
+
+### Optional SVG reconstruction
+
+With `--svg`, each Docling picture is passed to a long-lived
+[`baidu/Unlimited-SVG`](https://github.com/baidu/Unlimited-SVG) worker. The
+worker uses the upstream 2048 x 2048 global-view preprocessing path and is
+kept in a separate `uv` environment so its model stack cannot conflict with
+Granite Docling.
+
+Successful output is validated as XML, restricted to safe SVG constructs, and
+saved as a content-addressed sidecar beside the original PNG. The image manifest,
+Markdown/HTML extracted-image section, and chunk/image metadata identify the SVG
+when available.
+
+PNG remains canonical. Unlimited-SVG is a generative redrawer rather than a
+lossless extractor, so generated SVGs can change small text, Japanese glyphs,
+axis labels, line geometry, or fine details. Review important charts and
+drawings before treating the SVG as authoritative. Apple Silicon/MLX and CPU
+inference require a separate backend and are not enabled by this integration.
 
 ## Qdrant
 
