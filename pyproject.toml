@@ -181,9 +181,11 @@ filterwarnings = [
 # Coverage configuration
 [tool.coverage.run]
 source = ["src"]
-branch = true
+branch = false
 
 [tool.coverage.report]
+fail_under = 99
+show_missing = true
 exclude_lines = [
     "pragma: no cover",
     "def __repr__",

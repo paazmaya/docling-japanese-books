@@ -11,6 +11,8 @@ from tempfile import TemporaryDirectory
 from typing import Any
 from xml.etree import ElementTree
 
+FULL_MODEL_REVISION_PATTERN = re.compile(r"[0-9a-fA-F]{40}")
+
 
 def flatten_alpha(image: Any) -> Any:
     """Composite transparency onto white before the model sees the image."""
@@ -38,10 +40,24 @@ def prepare_image(image_path: Path, destination: Path) -> None:
         ).save(destination)
 
 
-def load_model(model_name: str) -> tuple[Any, Any]:
+def resolve_model(model_name: str, model_revision: str) -> str:
+    """Resolve a local model or a remotely pinned Hugging Face snapshot."""
+    from huggingface_hub import snapshot_download
+
+    if Path(model_name).exists():
+        return str(Path(model_name).resolve())
+    if FULL_MODEL_REVISION_PATTERN.fullmatch(model_revision) is None:
+        raise ValueError(
+            "Remote model loading requires a full 40-character commit hash"
+        )
+    return snapshot_download(model_name, revision=model_revision)
+
+
+def load_model(
+    model_name: str, model_revision: str, trust_remote_code: bool
+) -> tuple[Any, Any]:
     """Load the tokenizer and BF16 model on the worker's sole CUDA device."""
     import torch
-    from huggingface_hub import snapshot_download
     from safetensors import safe_open
     from safetensors.torch import load_file
     from transformers import AutoModel, AutoTokenizer
@@ -56,10 +72,11 @@ def load_model(model_name: str) -> tuple[Any, Any]:
             "Unlimited-SVG requires a BF16-capable NVIDIA GPU (Ampere or newer)"
         )
 
-    model_path = snapshot_download(model_name)
+    model_path = resolve_model(model_name, model_revision)
     tokenizer = AutoTokenizer.from_pretrained(
         model_path,
-        trust_remote_code=True,
+        trust_remote_code=trust_remote_code,
+        local_files_only=True,
     )
     options: dict[str, Any] = {"low_cpu_mem_usage": True}
     weights = list(Path(model_path).glob("model*.safetensors"))
@@ -74,7 +91,8 @@ def load_model(model_name: str) -> tuple[Any, Any]:
     model = (
         AutoModel.from_pretrained(
             model_path,
-            trust_remote_code=True,
+            trust_remote_code=trust_remote_code,
+            local_files_only=True,
             use_safetensors=True,
             torch_dtype=torch.bfloat16,
             attn_implementation="eager",
@@ -173,16 +191,29 @@ def main() -> int:
     """Load once, then handle JSON-lines conversion requests."""
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", default="baidu/Unlimited-SVG")
+    parser.add_argument("--model-revision", default="")
+    parser.add_argument("--trust-remote-code", action="store_true")
     args = parser.parse_args()
 
     try:
         with redirect_stdout(sys.stderr):
-            tokenizer, model = load_model(args.model)
+            tokenizer, model = load_model(
+                args.model,
+                args.model_revision,
+                args.trust_remote_code,
+            )
     except Exception as exc:
         send({"event": "startup_failed", "error": f"{type(exc).__name__}: {exc}"})
         return 1
 
-    send({"event": "ready", "model": args.model})
+    send(
+        {
+            "event": "ready",
+            "model": args.model,
+            "model_revision": args.model_revision,
+            "trust_remote_code": args.trust_remote_code,
+        }
+    )
     for line in sys.stdin:
         try:
             request = json.loads(line)

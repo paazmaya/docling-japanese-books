@@ -352,6 +352,14 @@ class SvgConfig(BaseModel):
         default="baidu/Unlimited-SVG",
         description="Hugging Face model used by the isolated SVG worker",
     )
+    model_revision: str = Field(
+        default="",
+        description="Immutable full commit hash required for remote SVG models",
+    )
+    trust_remote_code: bool = Field(
+        default=False,
+        description="Allow reviewed custom Python from the selected SVG model revision",
+    )
     worker_python: str = Field(
         default="workers/unlimited_svg/.venv/bin/python",
         description="Python executable from the isolated worker environment",

@@ -105,6 +105,11 @@ SVG path, prepare its worker environment separately:
 uv sync --project workers/unlimited_svg --python 3.12
 ```
 
+Remote SVG execution is disabled by default. Before using the default Hugging
+Face model, configure `svg.model_revision` with a reviewed full 40-character
+commit hash and explicitly set `svg.trust_remote_code` to `true`, or point
+`svg.model` at a reviewed local model directory.
+
 ### Model inventory
 
 | Role | Model | Dimension / size | Notes |

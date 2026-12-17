@@ -13,5 +13,7 @@ uv sync --project workers/unlimited_svg --python 3.12
 
 The main application starts this environment's Python automatically when
 processing is invoked with `--svg`. The first conversion downloads the model
-into the normal Hugging Face cache. To use a different environment or script,
-set `config.svg.worker_python` and `config.svg.worker_script`.
+at the reviewed `config.svg.model_revision` into the normal Hugging Face cache.
+Remote custom model code remains disabled until `config.svg.trust_remote_code`
+is explicitly enabled. To use a different environment or script, set
+`config.svg.worker_python` and `config.svg.worker_script`.

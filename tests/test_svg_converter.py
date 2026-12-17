@@ -2,6 +2,7 @@
 
 import sys
 from pathlib import Path
+from runpy import run_path
 
 import pytest
 
@@ -10,6 +11,11 @@ from docling_japanese_books.svg_converter import (
     SvgValidationError,
     SvgWorkerClient,
     validate_svg,
+)
+
+WORKER = run_path(
+    Path(__file__).parents[1] / "workers/unlimited_svg/worker.py",
+    run_name="unlimited_svg_worker_test",
 )
 
 
@@ -56,6 +62,15 @@ def test_validate_svg_accepts_safe_markup() -> None:
 def test_validate_svg_rejects_unsafe_or_invalid_markup(svg: str) -> None:
     with pytest.raises(SvgValidationError):
         validate_svg(svg)
+
+
+def test_worker_requires_immutable_remote_revision(tmp_path: Path) -> None:
+    resolve_model = WORKER["resolve_model"]
+
+    with pytest.raises(ValueError, match="40-character commit hash"):
+        resolve_model("baidu/Unlimited-SVG", "main")
+
+    assert resolve_model(str(tmp_path), "") == str(tmp_path.resolve())
 
 
 def test_worker_client_converts_and_atomically_stores_svg(tmp_path: Path) -> None:

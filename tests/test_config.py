@@ -90,6 +90,8 @@ def test_svg_config_defaults_are_opt_in() -> None:
 
     assert svg.enabled is False
     assert svg.model == "baidu/Unlimited-SVG"
+    assert svg.model_revision == ""
+    assert svg.trust_remote_code is False
     assert svg.timeout_seconds > 0
     assert 0 <= svg.temperature <= 2
 
