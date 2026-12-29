@@ -23,7 +23,7 @@ permissions: {}
 
 jobs:
   lint-and-basic-tests:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     permissions:
       contents: read
@@ -35,7 +35,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Python
-        uses: chainguard-actions/actions-setup-python@54626a9f20a67b48c7f84a1362272e3a2e22000c # v7.1.0
+        uses: chainguard-actions/actions-setup-python@0da0320881f1ca4ae313c5c241535edf62047a40 # v7.1.0
         with:
           python-version: ${{ env.PYTHON_VERSION }}
 
@@ -65,7 +65,7 @@ jobs:
           uv run --locked docling-japanese-books search --help
 
       - name: Upload coverage reports
-        uses: chainguard-actions/codecov-codecov-action@4e95a2ab133962d45d778e4ce39d1e21e4e536de # v7.1.1
+        uses: chainguard-actions/codecov-codecov-action@557a09aae97a3d0535b3d0e40c170356ac72aed5 # v7.2.0
         # Stop on verification or upload errors without failing the job.
         continue-on-error: true
         with:
